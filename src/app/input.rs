@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Drop tab `id` from the stable display order. Returns true if it was present.
+pub(super) fn remove_from_tab_order(order: &mut Vec<usize>, id: usize) -> bool {
+    let before = order.len();
+    order.retain(|&t| t != id);
+    order.len() != before
+}
+
 impl App {
     /// Handle a child shell exit for pane `id`: close exactly that pane. A
     /// non-focused pane of the active tab collapses out of the split; the active
@@ -58,8 +65,8 @@ impl App {
             }
         }
         // A background tab's focused pane (id == tab id): drop the whole tab,
-        // shutting down any sibling panes it owned. (Matches the pre-split
-        // behaviour, which left `tab_order` untouched here.)
+        // shutting down any sibling panes it owned. Its id must also leave
+        // `tab_order`, otherwise it lingers as a blank, unclickable ghost tab.
         if let Some(bi) = self.background.iter().position(|s| s.id == id) {
             let s = self.background.remove(bi);
             if let Some(g) = s.panes {
@@ -67,7 +74,9 @@ impl App {
                     p.shutdown();
                 }
             }
+            remove_from_tab_order(&mut self.tab_order, id);
             self.update_window_title();
+            self.mark_dirty(event_loop);
         }
     }
 
