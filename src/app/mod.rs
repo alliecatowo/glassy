@@ -47,6 +47,8 @@ mod event_loop;
 mod headless_input;
 mod helpers;
 mod hints;
+#[cfg(target_os = "macos")]
+mod image_paste;
 mod ime;
 mod input;
 mod keys;
@@ -870,6 +872,8 @@ pub struct App {
     /// Lazily-created OS clipboard handle (arboard). `None` until first use, and
     /// stays `None` if the platform clipboard is unavailable.
     clipboard: Option<arboard::Clipboard>,
+    #[cfg(target_os = "macos")]
+    pasted_images: image_paste::PastedImages,
 
     // Render-on-demand throttle state.
     dirty: bool,

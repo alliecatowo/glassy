@@ -86,10 +86,14 @@ core-graphics = "0.23.2"
 # objc2 ecosystem for macOS dock icon + global NSMenu bar — zero new transitive
 # deps, already pulled by winit.
 objc2 = "0.5.2"
-objc2-foundation = { version = "0.2.2", features = ["NSString"] }
+objc2-foundation = { version = "0.2.2", features = ["NSData", "NSDictionary", "NSString"] }
+tempfile = "3.27.0"
 objc2-app-kit = { version = "0.2.2", features = [
     "NSApplication",
+    "NSBitmapImageRep",
     "NSImage",
+    "NSImageRep",
+    "NSPasteboard",
     "NSMenu",
     "NSMenuItem",
     "NSResponder",

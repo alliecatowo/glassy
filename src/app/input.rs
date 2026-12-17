@@ -352,9 +352,27 @@ impl App {
         }
     }
 
-    /// Paste the OS clipboard contents into the child, honoring bracketed paste.
+    /// Paste the OS clipboard into the child, honoring bracketed paste. On
+    /// macOS, an image-only clipboard is delivered as a quoted PNG path.
     pub(crate) fn paste_clipboard(&mut self) {
+        if self.pty.is_none() {
+            return;
+        }
         let bracketed = self.term_mode().contains(TermMode::BRACKETED_PASTE);
+        #[cfg(target_os = "macos")]
+        let text = self.clipboard().map(|cb| cb.get_text()).and_then(|text| {
+            match self
+                .pasted_images
+                .input(text, image_paste::read_clipboard_png)
+            {
+                Ok(input) => input,
+                Err(error) => {
+                    log::debug!("clipboard paste failed: {error}");
+                    None
+                }
+            }
+        });
+        #[cfg(not(target_os = "macos"))]
         let text = self.clipboard().and_then(|cb| match cb.get_text() {
             Ok(t) => Some(t),
             Err(e) => {

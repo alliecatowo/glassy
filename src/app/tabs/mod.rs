@@ -80,6 +80,8 @@ impl App {
             last_click: None,
             hovered_link: None,
             clipboard: None,
+            #[cfg(target_os = "macos")]
+            pasted_images: image_paste::PastedImages::default(),
             bell_flash_until: None,
             audio_bell: AudioBell::new(),
             dirty: false,

@@ -17,6 +17,10 @@ shipped.
 
 ## [Unreleased]
 
+### Added
+
+- On macOS, terminal Paste sends an image-only clipboard as a quoted PNG file path. Paste still prefers text when both are available.
+
 ### Changed
 
 - Project home page at alliecatowo.github.io/glassy with screenshots and install commands (the package repos stay at `/deb/` and `/rpm/`).
