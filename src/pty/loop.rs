@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 use std::num::NonZeroUsize;
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use alacritty_terminal::event::{Event, EventListener, OnResize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::Term;
-use alacritty_terminal::tty::{self, EventedReadWrite};
+use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
 use alacritty_terminal::vte::ansi::Processor;
 use polling::{Event as PollEvent, Events, PollMode, Poller};
 
@@ -121,8 +122,8 @@ pub(crate) fn run_loop(
     images: Arc<FairMutex<ImageStore>>,
     prompts: Arc<Mutex<PromptTracker>>,
     overline: Arc<Mutex<crate::pty::overline::OverlineTracker>>,
+    sync_active: Arc<AtomicBool>,
 ) {
-    const PTY_KEY: usize = 1;
     let mut processor: Processor = Processor::new();
     let mut tap = crate::image::StreamTap::new();
 
@@ -140,9 +141,12 @@ pub(crate) fn run_loop(
     } else {
         PollMode::Oneshot
     };
-    // SAFETY: `fd` is owned by `pty`, which this thread owns for the whole loop;
-    // we delete it from the poller before `pty` is dropped at return.
-    if unsafe { poller.add_with_mode(fd, PollEvent::readable(PTY_KEY), mode) }.is_err() {
+    // Register BOTH the PTY master fd AND alacritty_terminal's SIGCHLD signal
+    // pipe via `EventedReadWrite::register` so child exits are detected even
+    // when a background job still holds the slave PTY fd open.
+    // SAFETY: `pty` is owned by this thread for the whole loop; we deregister
+    // it from the poller before `pty` is dropped at return.
+    if unsafe { pty.register(&poller, PollEvent::readable(0), mode) }.is_err() {
         return;
     }
 
@@ -193,26 +197,55 @@ pub(crate) fn run_loop(
     // ---- End command-zone capture -----------------------------------------------
 
     'main: loop {
-        // Compute the poll timeout: while inside a sync bracket, wake at the
-        // deadline so we never stall the UI longer than SYNC_TIMEOUT even if
-        // `?2026l` never arrives.
-        let timeout = if sync_depth > 0 {
-            sync_deadline.map(|d| d.saturating_duration_since(Instant::now()))
-        } else {
-            None // block until ready
+        // Compute the poll timeout: while inside a sync bracket (tracked either
+        // by our DECSET 2026 scanner or by vte's internal sync buffer), wake at
+        // the earliest deadline so we never stall the UI or trap buffered bytes.
+        let now = Instant::now();
+        let glassy_deadline = if sync_depth > 0 { sync_deadline } else { None };
+        let vte_deadline = processor.sync_timeout().sync_timeout();
+        let next_deadline = match (glassy_deadline, vte_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
+        let timeout = next_deadline.map(|d| d.saturating_duration_since(now));
 
         events.clear();
         if poller.wait(&mut events, timeout).is_err() {
             break;
         }
 
-        // Check for sync timeout expiry: if the deadline passed and we're still
-        // inside a bracket, force-close it and wake the UI.
-        if sync_depth > 0 && sync_deadline.is_some_and(|d| Instant::now() >= d) {
+        // Check for sync timeout expiry: if either our deadline or vte's own
+        // sync timeout elapsed, flush vte's internal sync buffer via
+        // `processor.stop_sync` (otherwise bytes buffered inside vte after an
+        // unclosed `?2026h` would stay trapped invisible!), clear sync_active,
+        // and wake the UI.
+        let now = Instant::now();
+        let glassy_expired = sync_depth > 0 && sync_deadline.is_some_and(|d| now >= d);
+        let vte_expired = processor
+            .sync_timeout()
+            .sync_timeout()
+            .is_some_and(|d| now >= d);
+        if glassy_expired || vte_expired {
+            let mut flushed_vte = false;
+            if processor.sync_timeout().sync_timeout().is_some() {
+                let mut t = term.lock();
+                processor.stop_sync(&mut *t);
+                let alt = t
+                    .mode()
+                    .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+                let hist = t.grid().history_size();
+                if alt != last_alt {
+                    last_alt = alt;
+                } else if hist > last_history {
+                    images.lock().scrolled(hist - last_history, hist);
+                }
+                last_history = hist;
+                flushed_vte = true;
+            }
             sync_depth = 0;
             sync_deadline = None;
-            if sync_pending_wakeup {
+            sync_active.store(false, Ordering::Release);
+            if sync_pending_wakeup || flushed_vte {
                 sync_pending_wakeup = false;
                 EventListener::send_event(&proxy, Event::Wakeup);
             }
@@ -246,304 +279,314 @@ pub(crate) fn run_loop(
             pending_input.clear();
         }
 
-        // Read pending output if the fd signalled readable.
-        if events.iter().any(|ev| ev.key == PTY_KEY && ev.readable) {
-            match pty.reader().read(&mut buf) {
-                Ok(0) => {
-                    child_exited = true; // EOF: child gone
-                    break 'main;
-                }
-                Ok(n) => {
-                    // Tap inline-image (kitty graphics) sequences out of the
-                    // stream, yielding VT byte runs interleaved with image display
-                    // points. Advance the parser for each run, then anchor each
-                    // image at the cursor cell it occupies at that point.
-                    let tap_events = tap.process(&buf[..n], &images);
-                    // Audited (w15 alacritty-surface, FairMutex item): the
-                    // PTY thread's own lock stays fair, and is already taken
-                    // once per `read()` (covering every tap event below), not
-                    // per tiny VT op — so there is no tight relock loop for the
-                    // render thread to be starved by. Left as-is, per the
-                    // audit's "leave PTY-thread sites alone" guidance.
-                    let mut term = term.lock();
-                    let mut did_process = false;
+        // Read pending output if the poller woke with any readable fd (PTY
+        // master or SIGCHLD pipe; on a pure SIGCHLD wake with no buffered
+        // output, the non-blocking read returns WouldBlock immediately).
+        if events.iter().any(|ev| ev.readable) {
+            // Process up to one chunk per poll turn normally, or drain any
+            // remaining kernel-buffered output once `ChildEvent::Exited` fires.
+            let mut drain_budget = 1usize;
+            let mut saw_child_exit = false;
+            loop {
+                let mut got_eof_or_err = false;
+                if drain_budget > 0 {
+                    drain_budget -= 1;
+                    match pty.reader().read(&mut buf) {
+                        Ok(0) => {
+                            child_exited = true; // EOF: child gone
+                            break 'main;
+                        }
+                        Ok(n) => {
+                            // Tap inline-image (kitty graphics) sequences out of the
+                            // stream, yielding VT byte runs interleaved with image display
+                            // points. Advance the parser for each run, then anchor each
+                            // image at the cursor cell it occupies at that point.
+                            let tap_events = tap.process(&buf[..n], &images);
+                            // Audited (w15 alacritty-surface, FairMutex item): the
+                            // PTY thread's own lock stays fair, and is already taken
+                            // once per `read()` (covering every tap event below), not
+                            // per tiny VT op — so there is no tight relock loop for the
+                            // render thread to be starved by. Left as-is, per the
+                            // audit's "leave PTY-thread sites alone" guidance.
+                            let mut term = term.lock();
+                            let mut did_process = false;
 
-                    for ev in tap_events {
-                        match ev {
-                            crate::image::TapEvent::Vt(bytes) => {
-                                // ---- modifyOtherKeys interception ----------------
-                                // Scan for `CSI > 4 ; N m` before feeding to the
-                                // alacritty parser (which ignores the sequence).
-                                // Forward the level to the UI thread so encode_key
-                                // can emit the CSI 27 ; mods ; code ~ form.
-                                if let Some(level) = scan::scan_modify_other_keys(&bytes) {
-                                    proxy.send_user(crate::pty::UserEvent::ModifyOtherKeys(
-                                        proxy.id, level,
-                                    ));
-                                }
-                                // SGR-Pixel mouse mode (DECSET 1016): alacritty does
-                                // not model it, so intercept the toggle and forward
-                                // the new state so report_mouse can encode pixel
-                                // coordinates instead of cell coordinates.
-                                if let Some(on) = scan::scan_sgr_pixel_1016(&bytes) {
-                                    proxy.send_user(crate::pty::UserEvent::SgrPixelMouse(
-                                        proxy.id, on,
-                                    ));
-                                }
-                                // Detect SGR 5/6 (text blink) in the byte stream.
-                                // alacritty_terminal silently ignores these attrs, so
-                                // we intercept here and arm the UI's text-blink timer.
-                                let has_blink_sgr = scan::scan_has_blink_sgr(&bytes);
-                                if has_blink_sgr {
-                                    proxy.send_user(crate::pty::UserEvent::TextBlinkPresent(
-                                        proxy.id,
-                                    ));
-                                }
+                            for ev in tap_events {
+                                match ev {
+                                    crate::image::TapEvent::Vt(bytes) => {
+                                        // ---- modifyOtherKeys interception ----------------
+                                        // Scan for `CSI > 4 ; N m` before feeding to the
+                                        // alacritty parser (which ignores the sequence).
+                                        // Forward the level to the UI thread so encode_key
+                                        // can emit the CSI 27 ; mods ; code ~ form.
+                                        if let Some(level) = scan::scan_modify_other_keys(&bytes) {
+                                            proxy.send_user(
+                                                crate::pty::UserEvent::ModifyOtherKeys(
+                                                    proxy.id, level,
+                                                ),
+                                            );
+                                        }
+                                        // SGR-Pixel mouse mode (DECSET 1016): alacritty does
+                                        // not model it, so intercept the toggle and forward
+                                        // the new state so report_mouse can encode pixel
+                                        // coordinates instead of cell coordinates.
+                                        if let Some(on) = scan::scan_sgr_pixel_1016(&bytes) {
+                                            proxy.send_user(crate::pty::UserEvent::SgrPixelMouse(
+                                                proxy.id, on,
+                                            ));
+                                        }
+                                        // Detect SGR 5/6 (text blink) in the byte stream.
+                                        // alacritty_terminal silently ignores these attrs, so
+                                        // we intercept here and arm the UI's text-blink timer.
+                                        let has_blink_sgr = scan::scan_has_blink_sgr(&bytes);
+                                        if has_blink_sgr {
+                                            proxy.send_user(
+                                                crate::pty::UserEvent::TextBlinkPresent(proxy.id),
+                                            );
+                                        }
 
-                                // ---- Synchronized output interception ------------
-                                // Scan for ?2026h (begin) and ?2026l (end) before
-                                // feeding to the parser. The bytes still go to
-                                // alacritty (which handles DECSET/DECRST for its own
-                                // purposes; 2026 is unknown to it and ignored).
-                                let (begin_count, end_count) = scan::scan_sync_2026(&bytes);
-                                if begin_count > 0 {
-                                    if sync_depth == 0 {
-                                        // Arm the deadline on the first open.
-                                        sync_deadline = Some(Instant::now() + SYNC_TIMEOUT);
-                                    }
-                                    sync_depth = sync_depth.saturating_add(begin_count);
-                                }
-                                if end_count > 0 {
-                                    sync_depth = sync_depth.saturating_sub(end_count);
-                                    if sync_depth == 0 {
-                                        sync_deadline = None;
-                                    }
-                                }
+                                        // ---- Synchronized output interception ------------
+                                        // Scan for ?2026h (begin) and ?2026l (end) before
+                                        // feeding to the parser. The bytes still go to
+                                        // alacritty (which handles DECSET/DECRST for its own
+                                        // purposes; 2026 is unknown to it and ignored).
+                                        let (begin_count, end_count) = scan::scan_sync_2026(&bytes);
+                                        if begin_count > 0 {
+                                            if sync_depth == 0 {
+                                                // Arm the deadline on the first open.
+                                                sync_deadline = Some(Instant::now() + SYNC_TIMEOUT);
+                                            }
+                                            sync_depth = sync_depth.saturating_add(begin_count);
+                                            sync_active.store(true, Ordering::Release);
+                                        }
+                                        if end_count > 0 {
+                                            sync_depth = sync_depth.saturating_sub(end_count);
+                                            if sync_depth == 0 {
+                                                sync_deadline = None;
+                                                sync_active.store(false, Ordering::Release);
+                                            }
+                                        }
 
-                                // A full screen erase (CSI 2J / 3J) or terminal
-                                // reset (RIS, ESC c) wipes the content images sit
-                                // on, so drop placements at that point in the
-                                // stream (ordered: images later in this read
-                                // survive, since the tap split them into their own
-                                // Display events after this Vt run).
-                                if scan::clears_screen(&bytes) {
-                                    images.lock().delete(0);
-                                    // The erase also wipes any cells overline sat
-                                    // on, so drop overline coverage too.
-                                    if let Ok(mut o) = overline.lock() {
-                                        o.clear();
+                                        // A full screen erase (CSI 2J / 3J) or terminal
+                                        // reset (RIS, ESC c) wipes the content images sit
+                                        // on, so drop placements at that point in the
+                                        // stream (ordered: images later in this read
+                                        // survive, since the tap split them into their own
+                                        // Display events after this Vt run).
+                                        if scan::clears_screen(&bytes) {
+                                            images.lock().delete(0);
+                                            // The erase also wipes any cells overline sat
+                                            // on, so drop overline coverage too.
+                                            if let Ok(mut o) = overline.lock() {
+                                                o.clear();
+                                            }
+                                            // The erase also wipes any SGR 5/6 blinking
+                                            // cells, so disarm the UI's text-blink timer —
+                                            // UNLESS this same burst also re-introduced blink
+                                            // (clear-then-reblink), in which case the
+                                            // TextBlinkPresent above already armed it and we
+                                            // must not cancel that.
+                                            if !has_blink_sgr {
+                                                proxy.send_user(
+                                                    crate::pty::UserEvent::TextBlinkCleared(
+                                                        proxy.id,
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        // Feed the bytes through the overline tracker,
+                                        // which advances the real parser while recording
+                                        // SGR 53 overline coverage (alacritty has no
+                                        // overline flag). Falls back to a plain advance for
+                                        // streams with no overline activity.
+                                        if let Ok(mut o) = overline.lock() {
+                                            o.advance(&mut *term, &mut processor, &bytes);
+                                        } else {
+                                            processor.advance(&mut *term, &bytes);
+                                        }
+                                        // If our scanner saw the matching `?2026l`
+                                        // (including combined forms like `?1004;2026l`
+                                        // that vte's literal ESU matcher skips), flush
+                                        // vte's internal sync buffer immediately.
+                                        if sync_depth == 0
+                                            && processor.sync_timeout().sync_timeout().is_some()
+                                        {
+                                            processor.stop_sync(&mut *term);
+                                        }
+                                        // Text that scrolled into history carries its
+                                        // inline images with it.
+                                        // (Entering/leaving the alt screen swaps in a grid
+                                        // with a different history; that is not a scroll.)
+                                        let alt = term.mode().contains(
+                                            alacritty_terminal::term::TermMode::ALT_SCREEN,
+                                        );
+                                        let hist = term.grid().history_size();
+                                        if alt != last_alt {
+                                            last_alt = alt;
+                                        } else if hist > last_history {
+                                            images.lock().scrolled(hist - last_history, hist);
+                                        }
+                                        last_history = hist;
+                                        did_process = true;
                                     }
-                                    // The erase also wipes any SGR 5/6 blinking
-                                    // cells, so disarm the UI's text-blink timer —
-                                    // UNLESS this same burst also re-introduced blink
-                                    // (clear-then-reblink), in which case the
-                                    // TextBlinkPresent above already armed it and we
-                                    // must not cancel that.
-                                    if !has_blink_sgr {
-                                        proxy.send_user(crate::pty::UserEvent::TextBlinkCleared(
-                                            proxy.id,
+                                    crate::image::TapEvent::Display(p) => {
+                                        // Anchor at the cursor's grid line (stable under
+                                        // viewport scrolling, unlike a viewport row).
+                                        let (row, col) = {
+                                            let cur = term.grid().cursor.point;
+                                            (cur.line.0, cur.column.0)
+                                        };
+                                        images.lock().place(p.id, row, col, p.cols, p.rows);
+                                        did_process = true;
+                                    }
+                                    crate::image::TapEvent::Delete(id) => {
+                                        images.lock().delete(id);
+                                        did_process = true;
+                                    }
+                                    crate::image::TapEvent::Cwd(path) => {
+                                        // OSC 7: surface the shell's cwd to the UI thread so
+                                        // new tabs/splits of this session can inherit it.
+                                        proxy.send_user(crate::pty::UserEvent::Cwd(proxy.id, path));
+                                    }
+                                    crate::image::TapEvent::SemanticMark(mark, exit, source) => {
+                                        if !mark_guard.accept(source) {
+                                            continue;
+                                        }
+                                        let row = {
+                                            let c = term.renderable_content();
+                                            c.cursor.point.line.0 + c.display_offset as i32
+                                        };
+                                        match mark {
+                                            'A' => {
+                                                if let Ok(mut p) = prompts.lock() {
+                                                    p.begin_block(row);
+                                                }
+                                            }
+                                            'B' => {
+                                                let cur = term.grid().cursor.point;
+                                                cmd_start = Some(super::cmdzone::CmdStart {
+                                                    line: cur.line.0,
+                                                    col: cur.column.0,
+                                                });
+                                            }
+                                            'C' => {
+                                                if let Ok(mut p) = prompts.lock() {
+                                                    p.command_started(row, Instant::now());
+                                                }
+                                                let cmd = match pending_e_cmdline.take() {
+                                                    Some(cmd) => {
+                                                        cmd_start = None;
+                                                        Some(cmd)
+                                                    }
+                                                    None => cmd_start.take().and_then(|start| {
+                                                        let end = term.grid().cursor.point;
+                                                        super::cmdzone::read_command_zone(
+                                                            term.grid(),
+                                                            start,
+                                                            end,
+                                                        )
+                                                    }),
+                                                };
+                                                if let Some(cmd) = cmd {
+                                                    last_command = Some(cmd.clone());
+                                                    proxy.send_user(
+                                                        crate::pty::UserEvent::CommandRun(
+                                                            proxy.id, cmd,
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            'D' => {
+                                                let duration = if let Ok(mut p) = prompts.lock() {
+                                                    p.command_finished(row, exit, Instant::now());
+                                                    p.last_finished().and_then(|b| b.duration())
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(d) = duration {
+                                                    proxy.send_user(
+                                                        crate::pty::UserEvent::CommandFinished {
+                                                            id: proxy.id,
+                                                            command: last_command.take(),
+                                                            exit,
+                                                            duration: d,
+                                                        },
+                                                    );
+                                                } else {
+                                                    last_command = None;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        proxy.send_user(crate::pty::UserEvent::SemanticMark(
+                                            proxy.id, mark, exit,
+                                        ));
+                                    }
+                                    crate::image::TapEvent::CommandLine(cmd) => {
+                                        if mark_guard.allows(crate::image::MarkSource::Osc633) {
+                                            pending_e_cmdline = Some(cmd);
+                                        }
+                                    }
+                                    crate::image::TapEvent::Notify(spec) => {
+                                        proxy.send_user(crate::pty::UserEvent::Notify(
+                                            proxy.id, spec,
+                                        ));
+                                    }
+                                    crate::image::TapEvent::Progress(state) => {
+                                        proxy.send_user(crate::pty::UserEvent::Progress(
+                                            proxy.id, state,
                                         ));
                                     }
                                 }
-                                // Feed the bytes through the overline tracker,
-                                // which advances the real parser while recording
-                                // SGR 53 overline coverage (alacritty has no
-                                // overline flag). Falls back to a plain advance for
-                                // streams with no overline activity.
-                                if let Ok(mut o) = overline.lock() {
-                                    o.advance(&mut *term, &mut processor, &bytes);
-                                } else {
-                                    processor.advance(&mut *term, &bytes);
-                                }
-                                // Text that scrolled into history carries its
-                                // inline images with it.
-                                // (Entering/leaving the alt screen swaps in a grid
-                                // with a different history; that is not a scroll.)
-                                let alt = term
-                                    .mode()
-                                    .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
-                                let hist = term.grid().history_size();
-                                if alt != last_alt {
-                                    last_alt = alt;
-                                } else if hist > last_history {
-                                    images.lock().scrolled(hist - last_history, hist);
-                                }
-                                last_history = hist;
-                                did_process = true;
                             }
-                            crate::image::TapEvent::Display(p) => {
-                                // Anchor at the cursor's grid line (stable under
-                                // viewport scrolling, unlike a viewport row).
-                                let (row, col) = {
-                                    let cur = term.grid().cursor.point;
-                                    (cur.line.0, cur.column.0)
-                                };
-                                images.lock().place(p.id, row, col, p.cols, p.rows);
-                                did_process = true;
-                            }
-                            crate::image::TapEvent::Delete(id) => {
-                                images.lock().delete(id);
-                                did_process = true;
-                            }
-                            crate::image::TapEvent::Cwd(path) => {
-                                // OSC 7: surface the shell's cwd to the UI thread so
-                                // new tabs/splits of this session can inherit it.
-                                proxy.send_user(crate::pty::UserEvent::Cwd(proxy.id, path));
-                            }
-                            crate::image::TapEvent::SemanticMark(mark, exit, source) => {
-                                // OSC 133 or OSC 633 (VS Code / iTerm2-flavored superset,
-                                // same A/B/C/D mark set): drive the per-session
-                                // command-block tracker AND capture the typed command
-                                // for the palette history. `mark_guard` adjudicates which
-                                // protocol wins for this session (a shell sourcing BOTH
-                                // integrations would otherwise double-count every block);
-                                // a mark from the non-winning protocol is dropped here,
-                                // before it ever reaches `PromptTracker` or the UI thread.
-                                //
-                                // `A` opens a block (prompt start; also records the row
-                                // for jump-to-prompt). `B` records the command-zone start
-                                // so the matching `C` can read the typed command text.
-                                // `C` marks output start + start time and forwards the
-                                // captured command. `D` closes the block with end time +
-                                // exit code. All rows are absolute grid offsets
-                                // (display_offset + cursor.line); `term` is already locked
-                                // above, so read through the guard directly.
-                                if !mark_guard.accept(source) {
-                                    continue;
-                                }
-                                let row = {
-                                    let c = term.renderable_content();
-                                    c.cursor.point.line.0 + c.display_offset as i32
-                                };
-                                match mark {
-                                    'A' => {
-                                        if let Ok(mut p) = prompts.lock() {
-                                            p.begin_block(row);
-                                        }
-                                    }
-                                    'B' => {
-                                        // Command start: record the cursor position so
-                                        // the matching `C` can read the typed command
-                                        // text from the grid starting here (used as a
-                                        // fallback if no OSC 633;E arrives before `C`).
-                                        let cur = term.grid().cursor.point;
-                                        cmd_start = Some(super::cmdzone::CmdStart {
-                                            line: cur.line.0,
-                                            col: cur.column.0,
-                                        });
-                                    }
-                                    'C' => {
-                                        if let Ok(mut p) = prompts.lock() {
-                                            p.command_started(row, Instant::now());
-                                        }
-                                        // Command executed: prefer the literal command
-                                        // line an OSC 633;E already reported (strictly
-                                        // reliable — straight from the shell), otherwise
-                                        // fall back to reading the typed text from the
-                                        // grid between the `B` point and the cursor.
-                                        // Either way forward the result to the UI
-                                        // history ring.
-                                        let cmd = match pending_e_cmdline.take() {
-                                            Some(cmd) => {
-                                                cmd_start = None;
-                                                Some(cmd)
-                                            }
-                                            None => cmd_start.take().and_then(|start| {
-                                                let end = term.grid().cursor.point;
-                                                super::cmdzone::read_command_zone(
-                                                    term.grid(),
-                                                    start,
-                                                    end,
-                                                )
-                                            }),
-                                        };
-                                        if let Some(cmd) = cmd {
-                                            // Remember the command text so the
-                                            // matching `D` can name it in the
-                                            // finish notification.
-                                            last_command = Some(cmd.clone());
-                                            proxy.send_user(crate::pty::UserEvent::CommandRun(
-                                                proxy.id, cmd,
-                                            ));
-                                        }
-                                    }
-                                    'D' => {
-                                        // Record the finish + read back the just-
-                                        // closed block's duration so the UI can fire
-                                        // a desktop notification for a long command
-                                        // that finished while unfocused.
-                                        let duration = if let Ok(mut p) = prompts.lock() {
-                                            p.command_finished(row, exit, Instant::now());
-                                            p.last_finished().and_then(|b| b.duration())
-                                        } else {
-                                            None
-                                        };
-                                        if let Some(d) = duration {
-                                            proxy.send_user(
-                                                crate::pty::UserEvent::CommandFinished {
-                                                    id: proxy.id,
-                                                    command: last_command.take(),
-                                                    exit,
-                                                    duration: d,
-                                                },
-                                            );
-                                        } else {
-                                            last_command = None;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                proxy.send_user(crate::pty::UserEvent::SemanticMark(
-                                    proxy.id, mark, exit,
-                                ));
-                            }
-                            crate::image::TapEvent::CommandLine(cmd) => {
-                                // OSC 633;E: VS Code's explicit command-line report.
-                                // Only trust it once this session has committed to (or
-                                // not yet chosen) the 633 protocol — see `mark_guard` —
-                                // so a losing 633 snippet coexisting with a winning 133
-                                // integration can't inject a stray command line. Kept
-                                // until the matching `C` mark consumes it.
-                                if mark_guard.allows(crate::image::MarkSource::Osc633) {
-                                    pending_e_cmdline = Some(cmd);
-                                }
-                            }
-                            crate::image::TapEvent::Notify(spec) => {
-                                // OSC 9 / OSC 777: forward the structured spec to the
-                                // UI thread so it can fire a rich native notification
-                                // when unfocused (icon/sound/urgency/actions).
-                                proxy.send_user(crate::pty::UserEvent::Notify(proxy.id, spec));
-                            }
-                            crate::image::TapEvent::Progress(state) => {
-                                // OSC 9;4: progress report — forward to the UI thread
-                                // so it can render the progress indicator in the status
-                                // bar / tab chip.
-                                proxy.send_user(crate::pty::UserEvent::Progress(proxy.id, state));
-                            }
-                        }
-                    }
-                    drop(term);
+                            drop(term);
 
-                    // Wake the UI only when we are outside a synchronized-output
-                    // bracket. Inside the bracket, set `sync_pending_wakeup` so the
-                    // wakeup is sent when the bracket closes (or times out).
-                    if did_process {
-                        if sync_depth == 0 {
-                            EventListener::send_event(&proxy, Event::Wakeup);
-                        } else {
-                            sync_pending_wakeup = true;
+                            // Wake the UI only when we are outside a synchronized-output
+                            // bracket. Inside the bracket, set `sync_pending_wakeup` so the
+                            // wakeup is sent when the bracket closes (or times out).
+                            if did_process {
+                                if sync_depth == 0 {
+                                    EventListener::send_event(&proxy, Event::Wakeup);
+                                } else {
+                                    sync_pending_wakeup = true;
+                                }
+                            }
+                        }
+                        Err(ref e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            got_eof_or_err = true;
+                        }
+                        Err(_) => {
+                            child_exited = true; // e.g. EIO when the child exits
+                            break 'main;
                         }
                     }
                 }
-                Err(ref e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => {
-                    child_exited = true; // e.g. EIO when the child exits
-                    break 'main;
+
+                // Check for SIGCHLD exit notification from alacritty_terminal's
+                // signal pipe. This catches shell exit even when a background job
+                // (e.g. `sleep 30 &`) still holds the slave PTY fd open so the
+                // master fd would otherwise never hit EOF.
+                if !saw_child_exit && let Some(ChildEvent::Exited(_)) = pty.next_child_event() {
+                    saw_child_exit = true;
+                    // Drain any final bytes already buffered in the kernel PTY
+                    // queue before emitting Event::Exit.
+                    drain_budget = 64;
+                    continue;
                 }
+
+                if saw_child_exit {
+                    if got_eof_or_err || drain_budget == 0 {
+                        child_exited = true;
+                        break 'main;
+                    }
+                    continue;
+                }
+                break;
             }
         }
 
@@ -553,15 +596,27 @@ pub(crate) fn run_loop(
         if mode == PollMode::Oneshot || need_write != want_write {
             want_write = need_write;
             let interest = if need_write {
-                PollEvent::all(PTY_KEY)
+                PollEvent::all(0)
             } else {
-                PollEvent::readable(PTY_KEY)
+                PollEvent::readable(0)
             };
-            let _ = poller.modify_with_mode(unsafe { BorrowedFd::borrow_raw(fd) }, interest, mode);
+            let _ = pty.reregister(&poller, interest, mode);
         }
     }
 
-    let _ = poller.delete(unsafe { BorrowedFd::borrow_raw(fd) });
+    // Flush any bytes still buffered inside vte's sync state (e.g. a child
+    // exited mid-`?2026h` bracket) before reporting exit.
+    if processor.sync_timeout().sync_timeout().is_some() {
+        let mut t = term.lock();
+        processor.stop_sync(&mut *t);
+        sync_pending_wakeup = true;
+    }
+    sync_active.store(false, Ordering::Release);
+    if sync_pending_wakeup {
+        EventListener::send_event(&proxy, Event::Wakeup);
+    }
+    let _ = pty.deregister(&poller);
+    drop(pty);
     if child_exited {
         EventListener::send_event(&proxy, Event::Exit);
     }

@@ -190,10 +190,16 @@ fn split_overline_sgr(bytes: &[u8]) -> Vec<Seg<'_>> {
         // Look for CSI = ESC [
         if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
             let mut j = i + 2;
-            // Skip private-mode prefixes (we only care about plain SGR, but be
-            // tolerant of leading intermediate bytes).
-            while j < bytes.len() && matches!(bytes[j], b'<' | b'>' | b'=' | b'?') {
+            // Plain SGR has no private-mode prefix (< > = ?); private CSI
+            // sequences like `CSI > 4 ; 0 m` (modifyOtherKeys) must NOT be
+            // misread as SGR 0 resets that clear overline.
+            if matches!(bytes.get(j), Some(b'<' | b'>' | b'=' | b'?')) {
                 j += 1;
+                while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                    j += 1;
+                }
+                i = if j < bytes.len() { j + 1 } else { j };
+                continue;
             }
             let params_start = j;
             while j < bytes.len()
@@ -245,15 +251,47 @@ fn overline_toggle(params: &[u8]) -> Option<bool> {
     if s.is_empty() {
         return Some(false);
     }
-    for tok in s.split(';') {
-        // A colon-subparameter group (e.g. `4:3`) — take the leading number.
-        let head = tok.split(':').next().unwrap_or("");
-        match head {
+    let toks: Vec<&str> = s.split(';').collect();
+    let mut k = 0;
+    while k < toks.len() {
+        let tok = toks[k];
+        if tok.contains(':') {
+            // Colon subparameters (e.g. `4:3`, `38:5:53`, `38:2::0:53:55`):
+            // only the leading code before `:` is an SGR attribute; its
+            // sub-arguments cannot toggle overline.
+            let head = tok.split(':').next().unwrap_or("");
+            match head {
+                "" | "0" => result = Some(false),
+                "53" => result = Some(true),
+                "55" => result = Some(false),
+                _ => {}
+            }
+            k += 1;
+            continue;
+        }
+        // Skip legacy semicolon extended color payloads (`38`/`48`/`58`
+        // followed by `;5;N` or `;2;R;G;B`) so palette index 53/55/0 or
+        // RGB channels 0/53/55 are never misread as overline toggles.
+        if matches!(tok, "38" | "48" | "58") {
+            match toks.get(k + 1).copied() {
+                Some("5") => {
+                    k += 3;
+                    continue;
+                }
+                Some("2") => {
+                    k += 5;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        match tok {
             "" | "0" => result = Some(false), // reset clears overline
             "53" => result = Some(true),
             "55" => result = Some(false),
             _ => {}
         }
+        k += 1;
     }
     result
 }

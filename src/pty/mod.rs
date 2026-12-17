@@ -14,6 +14,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,47 +33,122 @@ use crate::input::ModifyOtherKeys;
 pub mod cmdzone;
 pub mod r#loop;
 pub mod overline;
-mod scan;
+pub mod scan;
 
 // ---- Terminfo availability check ------------------------------------------------
 
-/// Check if a terminfo entry is available in the system terminfo database.
-/// Returns true if the entry can be found, false otherwise.
-/// This is a conservative check that doesn't fail; we just return false if the entry is missing.
-fn terminfo_available(name: &str) -> bool {
-    // Try standard terminfo paths in order:
-    // 1. $TERMINFO (user override)
-    // 2. $HOME/.terminfo (user's personal database)
-    // 3. /usr/share/terminfo (system database)
-    // 4. /lib/terminfo (fallback system location)
-    // 5. /etc/terminfo (another common location)
+/// Check whether a terminfo entry `name` exists inside a single terminfo
+/// directory, checking both the classic single-letter subdir (`g/glassy-256color`)
+/// and the macOS/BSD hex-encoded subdir (`67/glassy-256color`, where `0x67 == 'g'`).
+fn terminfo_dir_has(dir: &std::path::Path, name: &str) -> bool {
+    let Some(first_ch) = name.chars().next() else {
+        return false;
+    };
+    let first_str = first_ch.to_string();
+    let first_hex = format!("{:x}", first_ch as u32);
+    dir.join(&first_str).join(name).exists() || dir.join(&first_hex).join(name).exists()
+}
 
-    if let Ok(terminfo_path) = std::env::var("TERMINFO") {
-        let path = PathBuf::from(terminfo_path).join(&name[0..1]).join(name);
-        if path.exists() {
+/// Pure, env-injectable terminfo availability check (testable without mutating
+/// process-global environment variables).
+pub fn terminfo_available_in(
+    name: &str,
+    terminfo_env: Option<&str>,
+    terminfo_dirs_env: Option<&str>,
+    home_env: Option<&str>,
+    system_dirs: &[&str],
+) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+
+    if let Some(dir) = terminfo_env.filter(|s| !s.is_empty())
+        && terminfo_dir_has(std::path::Path::new(dir), name)
+    {
+        return true;
+    }
+
+    if let Some(dirs) = terminfo_dirs_env {
+        for entry in dirs.split(':') {
+            let dir = if entry.is_empty() {
+                // Per terminfo(5), an empty component in TERMINFO_DIRS means
+                // the default system database.
+                std::path::Path::new("/usr/share/terminfo")
+            } else {
+                std::path::Path::new(entry)
+            };
+            if terminfo_dir_has(dir, name) {
+                return true;
+            }
+        }
+    }
+
+    if let Some(home) = home_env.filter(|s| !s.is_empty()) {
+        let user_dir = PathBuf::from(home).join(".terminfo");
+        if terminfo_dir_has(&user_dir, name) {
             return true;
         }
     }
 
-    if let Ok(home) = std::env::var("HOME") {
-        let path = PathBuf::from(home)
-            .join(".terminfo")
-            .join(&name[0..1])
-            .join(name);
-        if path.exists() {
-            return true;
-        }
-    }
-
-    // Check system locations
-    for base in &["/usr/share/terminfo", "/lib/terminfo", "/etc/terminfo"] {
-        let path = PathBuf::from(base).join(&name[0..1]).join(name);
-        if path.exists() {
+    for base in system_dirs {
+        if terminfo_dir_has(std::path::Path::new(base), name) {
             return true;
         }
     }
 
     false
+}
+
+/// Default system terminfo search directories (including Homebrew on macOS).
+const SYSTEM_TERMINFO_DIRS: &[&str] = &[
+    "/opt/homebrew/share/terminfo",
+    "/usr/local/share/terminfo",
+    "/usr/share/terminfo",
+    "/lib/terminfo",
+    "/etc/terminfo",
+];
+
+/// Check if a terminfo entry is available in the system terminfo database.
+/// Returns true if the entry can be found, false otherwise.
+/// This is a conservative check that doesn't fail; we just return false if the entry is missing.
+pub fn terminfo_available(name: &str) -> bool {
+    let terminfo = std::env::var("TERMINFO").ok();
+    let terminfo_dirs = std::env::var("TERMINFO_DIRS").ok();
+    let home = std::env::var("HOME").ok();
+    terminfo_available_in(
+        name,
+        terminfo.as_deref(),
+        terminfo_dirs.as_deref(),
+        home.as_deref(),
+        SYSTEM_TERMINFO_DIRS,
+    )
+}
+
+/// Compute a fallback UTF-8 locale env var for macOS `.app` / Finder launches
+/// where `launchd` leaves `LANG`, `LC_CTYPE`, and `LC_ALL` unset (causing child
+/// shells to default to POSIX `"C"` ASCII-only encoding).
+///
+/// Respects any non-empty value already configured in `LC_ALL`, `LC_CTYPE`, or
+/// `LANG` (checked via `lookup_env`). Returns `Some(("LANG", "en_US.UTF-8"))`
+/// when `/usr/share/locale/en_US.UTF-8` exists, else `Some(("LC_CTYPE", "UTF-8"))`.
+pub fn macos_utf8_locale_fallback<F>(
+    lookup_env: F,
+    en_us_utf8_exists: bool,
+) -> Option<(&'static str, &'static str)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .any(|k| lookup_env(k).is_some_and(|v| !v.is_empty()));
+    if has_locale {
+        return None;
+    }
+    if en_us_utf8_exists {
+        Some(("LANG", "en_US.UTF-8"))
+    } else {
+        Some(("LC_CTYPE", "UTF-8"))
+    }
 }
 
 // ---- /proc-based pane-info helpers ------------------------------------------
@@ -271,7 +347,7 @@ fn read_foreground_comm_linux(shell_pid: u32) -> Option<String> {
 /// shell pid alone suffices; the pty master fd / `tcgetpgrp` are not needed.
 #[cfg(target_os = "macos")]
 mod macos_procinfo {
-    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::ffi::{c_char, c_int, c_void};
     use std::path::PathBuf;
 
     const PROC_PIDTBSDINFO: c_int = 3;
@@ -397,8 +473,12 @@ mod macos_procinfo {
     }
 
     fn cstr_field(buf: &[c_char]) -> Option<String> {
-        // SAFETY: buf is a NUL-terminated C string field from a libproc struct.
-        let s = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
+        // Bounded scan up to the fixed buffer length so a non-NUL-terminated
+        // kernel field can never read out of bounds.
+        // SAFETY: `c_char` and `u8` have identical size and alignment (1 byte).
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) };
+        let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        let s = String::from_utf8_lossy(&bytes[..nul]);
         let s = s.trim();
         (!s.is_empty()).then(|| s.to_string())
     }
@@ -606,26 +686,53 @@ impl std::fmt::Debug for ClipboardFormatter {
     }
 }
 
-/// Bridges `alacritty_terminal`'s `EventListener` to the winit event loop, tagging
-/// each forwarded event with its session id.
+/// Backing sink for [`EventProxy`]: the production winit `EventLoopProxy` or
+/// an `mpsc::Sender` used by headless / synthetic PTY integration tests.
+#[derive(Clone)]
+enum EventSink {
+    Winit(EventLoopProxy<UserEvent>),
+    Channel(Sender<UserEvent>),
+}
+
+/// Bridges `alacritty_terminal`'s `EventListener` to the winit event loop (or a
+/// test channel), tagging each forwarded event with its session id.
 #[derive(Clone)]
 pub struct EventProxy {
-    proxy: EventLoopProxy<UserEvent>,
+    sink: EventSink,
     pub id: usize,
 }
 
 impl EventProxy {
-    /// Create an EventProxy with the given proxy and session id.
+    /// Create an EventProxy with the given winit proxy and session id.
     pub fn new(proxy: EventLoopProxy<UserEvent>, id: usize) -> Self {
-        Self { proxy, id }
+        Self {
+            sink: EventSink::Winit(proxy),
+            id,
+        }
+    }
+
+    /// Create an EventProxy backed by an `mpsc::Sender<UserEvent>` so tests can
+    /// drive the real production `Pty` + `run_loop` without creating a GUI event loop.
+    pub fn from_sender(tx: Sender<UserEvent>, id: usize) -> Self {
+        Self {
+            sink: EventSink::Channel(tx),
+            id,
+        }
     }
 
     /// Forward a pre-built `UserEvent` (already tagged with this proxy's session
-    /// id) straight to the winit loop. Used for events the PTY loop derives itself
+    /// id) straight to the loop sink. Used for events the PTY loop derives itself
     /// rather than receiving from alacritty's `EventListener` (e.g. OSC 7 cwd,
     /// which alacritty's `Event` enum does not model).
     pub fn send_user(&self, event: UserEvent) {
-        let _ = self.proxy.send_event(event);
+        match &self.sink {
+            EventSink::Winit(proxy) => {
+                let _ = proxy.send_event(event);
+            }
+            EventSink::Channel(tx) => {
+                let _ = tx.send(event);
+            }
+        }
     }
 }
 
@@ -662,7 +769,7 @@ impl EventListener for EventProxy {
             _ => None,
         };
         if let Some(user_event) = mapped {
-            let _ = self.proxy.send_event(user_event);
+            self.send_user(user_event);
         }
     }
 }
@@ -901,6 +1008,12 @@ pub struct Pty {
     /// overline flag); the render path reads it via `overline.lock()` to set the
     /// per-cell `Decorations::overline` bit. See [`overline::OverlineTracker`].
     pub overline: Arc<Mutex<overline::OverlineTracker>>,
+    /// `true` while a synchronized-output bracket (`?2026h…?2026l`) is open on
+    /// the PTY thread. While set, the render thread reads `term.damage()` but
+    /// does NOT `reset_damage()`, so damage accumulates across the whole atomic
+    /// update instead of being lost when an unrelated mid-bracket render (cursor
+    /// blink, focus change, cursor trail) consumes it.
+    pub sync_active: Arc<AtomicBool>,
     /// PID of the spawned shell process. Used to read `/proc/<shell_pid>/cwd`
     /// and the tty foreground pgid for the pane header and status bar.
     pub shell_pid: u32,
@@ -918,6 +1031,131 @@ pub struct Pty {
     pub pane_info_at: Instant,
     tx: Sender<LoopMsg>,
     poller: Arc<Poller>,
+}
+
+/// Build an `alacritty_terminal` [`WindowSize`] whose pixel products
+/// (`num_cols * cell_width`, `num_lines * cell_height`) cannot overflow `u16`
+/// inside `alacritty_terminal::tty::unix::ToWinsize`.
+pub fn build_window_size(
+    cols: usize,
+    rows: usize,
+    cell_width: u16,
+    cell_height: u16,
+) -> WindowSize {
+    let num_cols = u16::try_from(cols).unwrap_or(u16::MAX);
+    let num_lines = u16::try_from(rows).unwrap_or(u16::MAX);
+    let safe_cell_w = if num_cols > 0 && num_cols.checked_mul(cell_width).is_none() {
+        u16::MAX / num_cols
+    } else {
+        cell_width
+    };
+    let safe_cell_h = if num_lines > 0 && num_lines.checked_mul(cell_height).is_none() {
+        u16::MAX / num_lines
+    } else {
+        cell_height
+    };
+    WindowSize {
+        num_cols,
+        num_lines,
+        cell_width: safe_cell_w,
+        cell_height: safe_cell_h,
+    }
+}
+
+/// Sanitize text before wrapping it in bracketed-paste markers (`\x1b[200~` …
+/// `\x1b[201~`). Strips embedded 7-bit ESC/CSI/OSC/DCS/APC/PM/SOS sequences,
+/// 8-bit C1 control characters (including 8-bit CSI `\u{009b}201~`), DEL, and
+/// C0 controls other than `\t`, `\n`, `\r`, while preserving all valid UTF-8
+/// text intact.
+pub fn sanitize_bracketed_paste(text: &str) -> String {
+    let mut sanitized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+
+    let skip_csi = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        // Parameter bytes 0x30..=0x3f, intermediate bytes 0x20..=0x2f,
+        // and one final byte 0x40..=0x7e.
+        while let Some(&c) = chars.peek() {
+            let cp = c as u32;
+            if (0x30..=0x3f).contains(&cp) {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        while let Some(&c) = chars.peek() {
+            let cp = c as u32;
+            if (0x20..=0x2f).contains(&cp) {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if let Some(&c) = chars.peek()
+            && (0x40..=0x7e).contains(&(c as u32))
+        {
+            chars.next();
+        }
+    };
+
+    let skip_string_seq = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        // OSC / DCS / SOS / PM / APC: consume until BEL (\x07), ST (ESC \), or
+        // 8-bit ST (\u{009c}).
+        while let Some(c) = chars.next() {
+            if c == '\x07' || c == '\u{009c}' {
+                break;
+            }
+            if c == '\x1b' && chars.peek() == Some(&'\\') {
+                chars.next();
+                break;
+            }
+        }
+    };
+
+    while let Some(c) = chars.next() {
+        let cp = c as u32;
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    skip_csi(&mut chars);
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    skip_string_seq(&mut chars);
+                }
+                Some(c2) if (0x20..=0x2f).contains(&(c2 as u32)) => {
+                    while let Some(&ic) = chars.peek() {
+                        if (0x20..=0x2f).contains(&(ic as u32)) {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(&fc) = chars.peek()
+                        && (0x30..=0x7e).contains(&(fc as u32))
+                    {
+                        chars.next();
+                    }
+                }
+                Some(c2) if (0x30..=0x7e).contains(&(c2 as u32)) => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            // 8-bit C1 CSI: strip along with its parameter/final bytes so
+            // `\u{009b}201~` cannot break out of bracketed paste.
+            '\u{009b}' => skip_csi(&mut chars),
+            // 8-bit C1 DCS / SOS / OSC / PM / APC string introducers.
+            '\u{0090}' | '\u{0098}' | '\u{009d}' | '\u{009e}' | '\u{009f}' => {
+                skip_string_seq(&mut chars);
+            }
+            // Allow tab, LF, CR; drop other C0 controls, DEL, and remaining C1 controls.
+            '\t' | '\n' | '\r' => sanitized.push(c),
+            _ if cp < 0x20 || cp == 0x7f || (0x80..=0x9f).contains(&cp) => {}
+            _ => sanitized.push(c),
+        }
+    }
+    sanitized
 }
 
 impl Pty {
@@ -941,13 +1179,72 @@ impl Pty {
         default_cursor_shape: alacritty_terminal::vte::ansi::CursorShape,
         default_cursor_blink: bool,
     ) -> anyhow::Result<Pty> {
-        tty::setup_env();
+        Self::spawn_with_proxy(
+            EventProxy::new(proxy, id),
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            shell,
+            working_directory,
+            scrollback,
+            word_separator,
+            default_cursor_shape,
+            default_cursor_blink,
+            HashMap::new(),
+        )
+    }
 
+    /// Production-path PTY spawn taking an arbitrary [`EventProxy`] (winit or
+    /// `mpsc::Sender`) and optional child-only `extra_env` overrides. Used by
+    /// both [`Pty::spawn`] and the headless synthetic PTY reliability harness so
+    /// tests exercise the exact production spawn/loop/VT/resize/exit path with
+    /// isolated temp `HOME` without touching process-global environment variables.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_proxy(
+        event_proxy: EventProxy,
+        cols: usize,
+        rows: usize,
+        cell_width: u16,
+        cell_height: u16,
+        shell: Option<Shell>,
+        working_directory: Option<PathBuf>,
+        scrollback: usize,
+        word_separator: &str,
+        default_cursor_shape: alacritty_terminal::vte::ansi::CursorShape,
+        default_cursor_blink: bool,
+        extra_env: HashMap<String, String>,
+    ) -> anyhow::Result<Pty> {
+        let id = event_proxy.id;
+        // Note: intentionally do NOT call `alacritty_terminal::tty::setup_env()`,
+        // which mutates process-global `environ` via `env::set_var` (UB when
+        // background threads are running). We set TERM/COLORTERM explicitly on
+        // the child process via `pty_options.env` below.
         let mut env = HashMap::new();
+
+        // Lookup helper preferring caller-supplied `extra_env` over process env
+        // so isolated tests can override TERMINFO/HOME/LANG without mutating
+        // process-global state.
+        let lookup_env = |key: &str| -> Option<String> {
+            if let Some(v) = extra_env.get(key) {
+                Some(v.clone())
+            } else {
+                std::env::var(key).ok()
+            }
+        };
 
         // Attempt to use glassy-256color terminfo if available, else fall back to xterm-256color.
         // The terminfo is installed by the package; if not available, the app still works correctly.
-        let term = if terminfo_available("glassy-256color") {
+        let ti_env = lookup_env("TERMINFO");
+        let ti_dirs_env = lookup_env("TERMINFO_DIRS");
+        let home_env = lookup_env("HOME");
+        let term = if terminfo_available_in(
+            "glassy-256color",
+            ti_env.as_deref(),
+            ti_dirs_env.as_deref(),
+            home_env.as_deref(),
+            SYSTEM_TERMINFO_DIRS,
+        ) {
             "glassy-256color".to_string()
         } else {
             "xterm-256color".to_string()
@@ -966,11 +1263,23 @@ impl Pty {
         // The actual window ID would be set by the app after window creation (not available at spawn time).
         // For now, these are placeholders that can be overridden by the application or environment.
         env.insert("GLASSY_WINDOW_ID".to_string(), "".to_string());
-        // WINDOWID traditionally holds an X11 window ID (as hex or decimal). We leave it empty/unset
-        // unless provided by the environment, since the window may not exist at spawn time.
-        // Applications can check for GLASSY_WINDOW_ID to detect running under glassy.
 
-        let event_proxy = EventProxy::new(proxy, id);
+        // Apply caller-provided child env overrides (e.g. isolated HOME/ZDOTDIR).
+        for (k, v) in &extra_env {
+            env.insert(k.clone(), v.clone());
+        }
+
+        // macOS Finder/launchd `.app` launches have no locale env vars set, which
+        // makes shells default to POSIX `"C"` (ASCII-only) and breaks UTF-8/CJK/
+        // emoji input and output. Guarantee a UTF-8 locale when unset/empty.
+        #[cfg(target_os = "macos")]
+        {
+            let en_us_exists = std::path::Path::new("/usr/share/locale/en_US.UTF-8").exists();
+            if let Some((k, v)) = macos_utf8_locale_fallback(lookup_env, en_us_exists) {
+                env.insert(k.to_string(), v.to_string());
+            }
+        }
+
         let grid = GridSize { cols, rows };
         // Merge user-configured word separators with the default set, deduped.
         let semantic_escape_chars = merge_word_separators(
@@ -992,13 +1301,7 @@ impl Pty {
             event_proxy.clone(),
         )));
 
-        // Safely convert cols/rows from usize to u16, capping at u16::MAX if needed.
-        let window_size = WindowSize {
-            num_cols: u16::try_from(cols).unwrap_or(u16::MAX),
-            num_lines: u16::try_from(rows).unwrap_or(u16::MAX),
-            cell_width,
-            cell_height,
-        };
+        let window_size = build_window_size(cols, rows, cell_width, cell_height);
         // `..default()` covers the windows-only `escape_args` field; on unix every
         // field is set explicitly, so silence the resulting needless-update lint.
         // When launched as a .app bundle (e.g. from Finder/DMG), the process CWD
@@ -1007,7 +1310,7 @@ impl Pty {
         let working_directory = working_directory.or_else(|| {
             let cwd = std::env::current_dir().ok()?;
             if cwd == std::path::Path::new("/") {
-                std::env::var_os("HOME").map(std::path::PathBuf::from)
+                home_env.filter(|s| !s.is_empty()).map(PathBuf::from)
             } else {
                 None
             }
@@ -1021,7 +1324,16 @@ impl Pty {
             env,
             ..PtyOptions::default()
         };
-        let pty = tty::new(&pty_options, window_size, id as u64)?;
+        // Serialize `tty::new` across threads: on macOS/BSD, `rustix_openpty`
+        // calls `libc::openpty`, which internally uses the non-thread-safe
+        // static `ptsname()` buffer and sets `CLOEXEC` non-atomically before
+        // `fork`/`exec`. Concurrent spawns without a lock can race with ENXIO
+        // or leak slave PTY descriptors into sibling children.
+        static PTY_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+        let pty = {
+            let _spawn_guard = PTY_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            tty::new(&pty_options, window_size, id as u64)?
+        };
 
         // Capture the shell PID before moving `pty` into the PTY loop thread.
         let shell_pid = pty.child().id();
@@ -1031,12 +1343,14 @@ impl Pty {
         let images = Arc::new(FairMutex::new(ImageStore::new()));
         let prompts = Arc::new(Mutex::new(PromptTracker::new()));
         let overline = Arc::new(Mutex::new(overline::OverlineTracker::new()));
+        let sync_active = Arc::new(AtomicBool::new(false));
 
         let loop_term = term.clone();
         let loop_poller = poller.clone();
         let loop_images = images.clone();
         let loop_prompts = prompts.clone();
         let loop_overline = overline.clone();
+        let loop_sync_active = sync_active.clone();
         // 256 KiB stack: the PTY read/parse loop has no deep recursion (only a
         // fixed read buffer + a handful of local variables), so the default
         // 8 MiB OS stack is wasteful. See `r#loop::PTY_THREAD_STACK`.
@@ -1053,6 +1367,7 @@ impl Pty {
                     loop_images,
                     loop_prompts,
                     loop_overline,
+                    loop_sync_active,
                 );
             })?;
 
@@ -1067,6 +1382,7 @@ impl Pty {
             images,
             prompts,
             overline,
+            sync_active,
             shell_pid,
             shell_comm,
             pane_info,
@@ -1098,29 +1414,7 @@ impl Pty {
             return;
         }
         if bracketed {
-            // Strip both bracketed-paste markers (200~ and 201~) and broader C1/ESC
-            // sequences that could interfere with correct pasting.
-            let step1 = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
-            // Filter out ESC-based control sequences (OSC, CSI, etc.) that shouldn't
-            // be pasted, preserving only safe printable/whitespace characters.
-            // Operate on chars (not raw bytes): casting a UTF-8 continuation byte
-            // via `as char` would mangle non-ASCII clipboard content into Latin-1.
-            let mut sanitized = String::new();
-            let mut chars = step1.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '\x1b' {
-                    // Skip an ESC-based sequence: ESC X ... terminator (>= 0x40).
-                    for c2 in chars.by_ref() {
-                        if (c2 as u32) >= 0x40 {
-                            break;
-                        }
-                    }
-                } else if (c as u32) < 0x20 && c != '\t' && c != '\n' && c != '\r' {
-                    // Skip other control characters except tab, newline, carriage return.
-                } else {
-                    sanitized.push(c);
-                }
-            }
+            let sanitized = sanitize_bracketed_paste(text);
             let mut out = Vec::with_capacity(sanitized.len() + 12);
             out.extend_from_slice(b"\x1b[200~");
             out.extend_from_slice(sanitized.as_bytes());
@@ -1133,15 +1427,12 @@ impl Pty {
 
     /// Inform the PTY + terminal of a new grid size.
     pub fn resize(&self, cols: usize, rows: usize, cell_width: u16, cell_height: u16) {
-        // Safely convert cols/rows from usize to u16, capping at u16::MAX if needed.
-        let window_size = WindowSize {
-            num_cols: u16::try_from(cols).unwrap_or(u16::MAX),
-            num_lines: u16::try_from(rows).unwrap_or(u16::MAX),
-            cell_width,
-            cell_height,
-        };
-        self.send(LoopMsg::Resize(window_size));
+        let window_size = build_window_size(cols, rows, cell_width, cell_height);
+        // Resize `Term` BEFORE sending `LoopMsg::Resize` so the PTY thread's
+        // `last_history` snapshot and any immediate SIGWINCH redraw from the
+        // child always observe the new grid dimensions.
         self.term.lock().resize(GridSize { cols, rows });
+        self.send(LoopMsg::Resize(window_size));
     }
 
     /// Update the terminal's DEFAULT cursor style (shape + blink) live, e.g. from
