@@ -354,7 +354,6 @@ impl App {
 
     /// Paste the OS clipboard contents into the child, honoring bracketed paste.
     pub(crate) fn paste_clipboard(&mut self) {
-        let bracketed = self.term_mode().contains(TermMode::BRACKETED_PASTE);
         let text = self.clipboard().and_then(|cb| match cb.get_text() {
             Ok(t) => Some(t),
             Err(e) => {
@@ -362,21 +361,28 @@ impl App {
                 None
             }
         });
-        if let (Some(text), Some(pty)) = (text, self.pty.as_ref()) {
-            pty.term.lock().scroll_display(Scroll::Bottom);
-            // Honor broadcast input: a paste while broadcasting reaches every
-            // pane of a split tab, matching the typed-input fan-out.
-            if self.broadcast_input
-                && let Some(g) = self.panes.as_ref()
-            {
-                pty.paste(&text, bracketed);
-                for other in g.others.values() {
-                    other.paste(&text, bracketed);
-                }
-            } else {
-                pty.paste(&text, bracketed);
-            }
+        if let Some(text) = text {
+            self.paste_text(&text);
         }
+    }
+
+    /// Paste `text` into the focused pane, or into every pane of a split tab
+    /// while broadcasting. Each pane's own bracketed-paste mode is honored.
+    fn paste_text(&self, text: &str) {
+        let Some(pty) = self.pty.as_ref() else {
+            return;
+        };
+        pty.term.lock().scroll_display(Scroll::Bottom);
+        // Only the focused pane is scrolled to the bottom (same as before).
+        let others =
+            select_paste_targets(self.broadcast_input, self.panes.as_ref().map(|g| &g.others));
+        fan_out_paste(
+            pty,
+            &others,
+            text,
+            |p| p.term.lock().mode().contains(TermMode::BRACKETED_PASTE),
+            |p, t, b| p.paste(t, b),
+        );
     }
 
     /// Copy the current selection to the X11/Wayland PRIMARY selection (Linux
@@ -423,14 +429,8 @@ impl App {
             None
         };
         if let Some(text) = primary_text {
-            // Paste PRIMARY text directly.
-            let bracketed = self.term_mode().contains(TermMode::BRACKETED_PASTE);
-            if let Some(pty) = self.pty.as_ref() {
-                pty.term
-                    .lock()
-                    .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
-                pty.paste(&text, bracketed);
-            }
+            // Paste PRIMARY text, honoring broadcast like Ctrl-V does.
+            self.paste_text(&text);
         } else {
             // PRIMARY unavailable: fall back to standard clipboard.
             self.paste_clipboard();
@@ -678,9 +678,70 @@ pub fn selection_to_html(text: &str) -> String {
     format!("<pre style=\"font-family:monospace;white-space:pre\">{body}</pre>")
 }
 
+/// Parked panes that should also receive a paste: all of them when
+/// broadcasting in a split tab, none otherwise (or when there is no split).
+fn select_paste_targets<T>(
+    broadcast: bool,
+    others: Option<&std::collections::HashMap<usize, T>>,
+) -> Vec<&T> {
+    match others {
+        Some(map) if broadcast => map.values().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Send `text` to `focused` and then every pane in `others` (empty when not
+/// broadcasting), asking `bracketed_of` for each pane's own bracketed-paste
+/// mode. Shared by Ctrl-V and middle-click so both behave identically.
+fn fan_out_paste<T>(
+    focused: &T,
+    others: &[&T],
+    text: &str,
+    bracketed_of: impl Fn(&T) -> bool,
+    mut send: impl FnMut(&T, &str, bool),
+) {
+    send(focused, text, bracketed_of(focused));
+    for p in others {
+        send(p, text, bracketed_of(p));
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::selection_to_html;
+    use super::{fan_out_paste, select_paste_targets, selection_to_html};
+    use std::collections::HashMap;
+
+    #[test]
+    fn paste_targets_follow_broadcast_and_split_state() {
+        let map: HashMap<usize, u8> = HashMap::from([(1, 10), (2, 20)]);
+        let mut on: Vec<u8> = select_paste_targets(true, Some(&map))
+            .into_iter()
+            .copied()
+            .collect();
+        on.sort();
+        assert_eq!(on, vec![10, 20]);
+        assert!(select_paste_targets(false, Some(&map)).is_empty());
+        assert!(select_paste_targets::<u8>(true, None).is_empty());
+    }
+
+    // Panes modelled as (id, bracketed).
+    fn run(focused: (u8, bool), others: &[(u8, bool)]) -> Vec<(u8, bool)> {
+        let refs: Vec<&(u8, bool)> = others.iter().collect();
+        let mut got = Vec::new();
+        fan_out_paste(&focused, &refs, "x", |p| p.1, |p, _, b| got.push((p.0, b)));
+        got
+    }
+
+    #[test]
+    fn paste_broadcast_reaches_every_pane_with_own_bracketed_mode() {
+        let got = run((1, true), &[(2, false), (3, true)]);
+        assert_eq!(got, vec![(1, true), (2, false), (3, true)]);
+    }
+
+    #[test]
+    fn paste_without_broadcast_reaches_only_focused_pane() {
+        assert_eq!(run((1, false), &[]), vec![(1, false)]);
+    }
 
     #[test]
     fn html_escapes_special_chars() {
