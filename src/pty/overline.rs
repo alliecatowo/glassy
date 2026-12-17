@@ -85,10 +85,27 @@ impl OverlineTracker {
         processor: &mut Processor,
         bytes: &[u8],
     ) {
+        let mut observer = super::scroll::PrimaryScrollObserver::new(term.grid().screen_lines());
+        let mut tracked = super::scroll::TrackedTerm {
+            term,
+            observer: &mut observer,
+        };
+        self.advance_tracked(&mut tracked, processor, bytes);
+    }
+
+    /// Scroll-observed variant of [`Self::advance`]: feeds every byte through
+    /// `tracked` so `PrimaryScrollObserver` sees exact primary-screen line
+    /// rotations while overline coverage is recorded against `tracked.term`.
+    pub(crate) fn advance_tracked<T: EventListener>(
+        &mut self,
+        tracked: &mut super::scroll::TrackedTerm<'_, T>,
+        processor: &mut Processor,
+        bytes: &[u8],
+    ) {
         // Fast path: if overline has never been seen in this run AND is not active,
         // a quick scan avoids the per-segment cursor reads for the common stream.
         if !self.active && !run_has_overline_sgr(bytes) {
-            processor.advance(term, bytes);
+            processor.advance(tracked, bytes);
             return;
         }
         for seg in split_overline_sgr(bytes) {
@@ -99,15 +116,15 @@ impl OverlineTracker {
                         continue;
                     }
                     if !self.active {
-                        processor.advance(term, slice);
+                        processor.advance(tracked, slice);
                         continue;
                     }
                     // Overline active: bracket the print with cursor reads so we
                     // can mark exactly the cells alacritty wrote into.
-                    let (before, off_before) = cursor_abs(term);
-                    processor.advance(term, slice);
-                    let (after, off_after) = cursor_abs(term);
-                    self.mark_swept(before, off_before, after, off_after, term);
+                    let (before, off_before) = cursor_abs(tracked.term);
+                    processor.advance(tracked, slice);
+                    let (after, off_after) = cursor_abs(tracked.term);
+                    self.mark_swept(before, off_before, after, off_after, tracked.term);
                 }
             }
         }

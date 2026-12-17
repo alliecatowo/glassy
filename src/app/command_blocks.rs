@@ -55,26 +55,42 @@ pub fn chrome_enabled(
     )
 }
 
-/// Set of folded command blocks for one session, keyed by the block's prompt
-/// row (a stable-enough identity within a session's scrollback lifetime).
+/// Whether the `ToggleFold` action is permitted for the current tab/pane state.
+///
+/// Folding is single-pane only (the split-pane renderer does not paint
+/// command-block overlays), so `is_split == true` always suppresses folding in
+/// addition to `command_blocks = off`, `command_fold = false`, and alt-screen.
+pub fn can_toggle_command_fold(
+    mode: CommandBlocksMode,
+    command_badges: bool,
+    command_fold: bool,
+    alt_screen: bool,
+    is_split: bool,
+) -> bool {
+    !is_split && chrome_enabled(mode, command_badges, command_fold, alt_screen).1
+}
+
+/// Set of folded command blocks for one session, keyed by each block's stable
+/// monotonic [`CommandBlock::id`] (so folded state stays attached to the exact
+/// same command even as scrollback rotates its grid rows).
 #[derive(Default)]
 pub struct FoldState {
-    /// Absolute prompt rows whose command output is folded.
-    folded: std::collections::HashSet<i32>,
+    /// Stable block ids whose command output is folded.
+    folded: std::collections::HashSet<u64>,
 }
 
 impl FoldState {
-    /// Whether the block anchored at `prompt_row` is currently folded.
-    pub fn is_folded(&self, prompt_row: i32) -> bool {
-        self.folded.contains(&prompt_row)
+    /// Whether the block with `block_id` is currently folded.
+    pub fn is_folded(&self, block_id: u64) -> bool {
+        self.folded.contains(&block_id)
     }
 
-    /// Toggle the fold state of the block at `prompt_row`. Returns the new state.
-    pub fn toggle(&mut self, prompt_row: i32) -> bool {
-        if self.folded.remove(&prompt_row) {
+    /// Toggle the fold state of the block with `block_id`. Returns the new state.
+    pub fn toggle(&mut self, block_id: u64) -> bool {
+        if self.folded.remove(&block_id) {
             false
         } else {
-            self.folded.insert(prompt_row);
+            self.folded.insert(block_id);
             true
         }
     }
@@ -84,6 +100,34 @@ impl FoldState {
     pub fn any(&self) -> bool {
         !self.folded.is_empty()
     }
+}
+
+/// Half-open grid-line range `[start, end)` of a finished block's output body
+/// (starting after its prompt line, exclusive of its `D`-mark line where the
+/// next prompt begins). Returns `None` when the block is still running or
+/// produced zero output lines.
+pub(crate) fn block_output_range(b: &CommandBlock) -> Option<(i32, i32)> {
+    let o = b.output_row?;
+    let e = b.end_row?;
+    let start = o.max(b.prompt_row.saturating_add(1));
+    (e > start).then_some((start, e))
+}
+
+/// Half-open grid-line range `[start, end)` of a finished block's card chrome
+/// band (`prompt_row .. end_row`, at least 1 row for no-output commands, and
+/// clamped so it never overlaps the following block's `prompt_row`).
+pub(crate) fn block_chrome_range(
+    blocks: &std::collections::VecDeque<CommandBlock>,
+    idx: usize,
+) -> Option<(i32, i32)> {
+    let b = blocks.get(idx)?;
+    let e = b.end_row?;
+    let start = b.prompt_row;
+    let mut end = e.max(start.saturating_add(1));
+    if let Some(next) = blocks.get(idx + 1) {
+        end = end.min(next.prompt_row);
+    }
+    (end > start).then_some((start, end))
 }
 
 /// Format a command duration compactly: `820ms`, `1.2s`, `3m04s`. Sub-second is
@@ -116,58 +160,71 @@ pub(crate) struct BadgePaint {
     pub folded: bool,
 }
 
-/// Build the list of badges to paint for the blocks whose prompt row is within
-/// the current viewport `[display_offset .. display_offset + rows)`.
+/// Build the list of prompt-row badge/caret entries to paint for finished
+/// blocks whose prompt line is within the live viewport (`vp = prompt_row +
+/// display_offset`, in `0..rows`).
 ///
-/// `display_offset` is the live scrollback offset (absolute_row = vp_row +
-/// display_offset for the bottom-anchored grid: vp_row = prompt_row -
-/// display_offset). Only *finished* blocks get a badge (a running command has no
-/// exit code / duration yet).
+/// Supports `show_badges = false, show_folds = true` cleanly: foldable blocks
+/// still emit an entry with empty `text` and `gui::fg_dim()` so the fold caret
+/// renders without leaking an exit badge. Only *finished* blocks get an entry.
 pub(crate) fn build_badges(
     blocks: &std::collections::VecDeque<CommandBlock>,
     folds: &FoldState,
     display_offset: i32,
     rows: usize,
+    show_badges: bool,
+    show_folds: bool,
 ) -> Vec<BadgePaint> {
+    if !show_badges && !show_folds {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for b in blocks.iter() {
         if !b.is_finished() {
             continue;
         }
-        // Map the absolute prompt row to a viewport row.
-        let vp = b.prompt_row - display_offset;
+        // Map the grid Line to a viewport row (`vp = line + display_offset`).
+        let vp = b.prompt_row + display_offset;
         if vp < 0 || vp >= rows as i32 {
             continue;
         }
-        let exit = b.exit_code;
-        let ok = b.succeeded();
-        let color = if ok {
-            color::success()
-        } else {
-            color::danger()
-        };
-        // Label: status glyph + (failing exit code) + duration.
-        let mut text = if ok {
-            "\u{2713}".to_string() // ✓
-        } else {
-            "\u{2717}".to_string() // ✗
-        };
-        if let Some(code) = exit.filter(|&c| c != 0) {
-            text.push_str(&format!(" {code}"));
+        let foldable = show_folds && block_output_range(b).is_some();
+        if !show_badges && !foldable {
+            continue;
         }
-        if let Some(d) = b.duration() {
-            // Only show duration for commands that took long enough to matter.
-            if d.as_millis() >= 50 {
-                text.push_str(&format!(" {}", format_duration(d)));
+        let (text, color) = if show_badges {
+            let exit = b.exit_code;
+            let ok = b.succeeded();
+            let color = if ok {
+                color::success()
+            } else {
+                color::danger()
+            };
+            // Label: status glyph + (failing exit code) + duration.
+            let mut text = if ok {
+                "\u{2713}".to_string() // ✓
+            } else {
+                "\u{2717}".to_string() // ✗
+            };
+            if let Some(code) = exit.filter(|&c| c != 0) {
+                text.push_str(&format!(" {code}"));
             }
-        }
-        let foldable = b.output_row.is_some() && b.end_row.is_some();
+            if let Some(d) = b.duration() {
+                // Only show duration for commands that took long enough to matter.
+                if d.as_millis() >= 50 {
+                    text.push_str(&format!(" {}", format_duration(d)));
+                }
+            }
+            (text, color)
+        } else {
+            (String::new(), gui::fg_dim())
+        };
         out.push(BadgePaint {
             vp_row: vp as usize,
             text,
             color,
             foldable,
-            folded: folds.is_folded(b.prompt_row),
+            folded: foldable && folds.is_folded(b.id),
         });
     }
     out
@@ -184,9 +241,8 @@ pub(crate) struct FoldRange {
 }
 
 /// Compute the viewport row ranges of folded command output, clamped to the
-/// visible grid. Each finished, folded block hides its output rows
-/// `(output_row + 1 ..= end_row)` (the line after the command, through the line
-/// the prompt's `D` mark landed on).
+/// visible grid. Each finished, folded block hides its half-open output range
+/// [`block_output_range`].
 pub(crate) fn build_fold_ranges(
     blocks: &std::collections::VecDeque<CommandBlock>,
     folds: &FoldState,
@@ -198,21 +254,14 @@ pub(crate) fn build_fold_ranges(
     }
     let mut out = Vec::new();
     for b in blocks.iter() {
-        let (Some(o), Some(e)) = (b.output_row, b.end_row) else {
+        if !folds.is_folded(b.id) {
+            continue;
+        }
+        let Some((abs_start, abs_end)) = block_output_range(b) else {
             continue;
         };
-        if !folds.is_folded(b.prompt_row) {
-            continue;
-        }
-        // Hide the output body: the first output line through the row before the
-        // next prompt's D mark. Keep the command line itself (output_row) visible.
-        let abs_start = o + 1;
-        let abs_end = e; // exclusive of the D-mark row keeps the next prompt visible
-        if abs_end <= abs_start {
-            continue;
-        }
-        let vp_start = (abs_start - display_offset).max(0);
-        let vp_end = (abs_end - display_offset).clamp(0, rows as i32);
+        let vp_start = (abs_start + display_offset).max(0);
+        let vp_end = (abs_end + display_offset).clamp(0, rows as i32);
         if vp_end <= vp_start {
             continue;
         }
@@ -225,15 +274,15 @@ pub(crate) fn build_fold_ranges(
     out
 }
 
-/// One command-block "card" band to paint behind a finished command's full row
-/// range (its prompt line through its `D`-mark line), in viewport rows. Purely
-/// presentational: unlike [`FoldRange`] (only ever covers *folded* blocks), a
-/// card is drawn for every finished block whenever `command_blocks = cards` is
-/// on, whether or not that block also happens to be folded.
+/// One command-block "card" band to paint behind a finished command's row range,
+/// in viewport rows. Purely presentational: unlike [`FoldRange`] (only ever
+/// covers *folded* blocks), a card is drawn for every finished block whenever
+/// `command_blocks = cards` is on, whether or not that block also happens to be
+/// folded.
 pub(crate) struct ChromeBand {
     /// First viewport row of the block (its prompt line), inclusive.
     pub start_vp: usize,
-    /// One past the last viewport row of the block (its `D`-mark line).
+    /// One past the last viewport row of the block (exclusive of the next prompt).
     pub end_vp: usize,
     /// Left-rail accent color: success green / failure red, matching the
     /// badge's own coloring so the card and its badge read as one unit.
@@ -241,7 +290,7 @@ pub(crate) struct ChromeBand {
 }
 
 /// Compute the viewport row ranges of every finished command block's card band
-/// (`prompt_row..=end_row`), clamped to the visible grid. Empty when `blocks`
+/// via [`block_chrome_range`], clamped to the visible grid. Empty when `blocks`
 /// has no finished entries in view; the caller only calls this at all when
 /// `command_blocks == CommandBlocksMode::Cards` (see `render.rs`).
 pub(crate) fn build_chrome_bands(
@@ -250,15 +299,12 @@ pub(crate) fn build_chrome_bands(
     rows: usize,
 ) -> Vec<ChromeBand> {
     let mut out = Vec::new();
-    for b in blocks.iter() {
-        let Some(e) = b.end_row else { continue };
-        let abs_start = b.prompt_row;
-        let abs_end = e + 1; // +1: inclusive of the D-mark row itself
-        if abs_end <= abs_start {
+    for (idx, b) in blocks.iter().enumerate() {
+        let Some((abs_start, abs_end)) = block_chrome_range(blocks, idx) else {
             continue;
-        }
-        let vp_start = (abs_start - display_offset).max(0);
-        let vp_end = (abs_end - display_offset).clamp(0, rows as i32);
+        };
+        let vp_start = (abs_start + display_offset).max(0);
+        let vp_end = (abs_end + display_offset).clamp(0, rows as i32);
         if vp_end <= vp_start {
             continue;
         }
@@ -275,39 +321,66 @@ pub(crate) fn build_chrome_bands(
     out
 }
 
+/// Viewport `(start_vp, end_vp)` spans for all visible `command_blocks = cards`
+/// bands. Thin pure wrapper over [`build_chrome_bands`] for integration tests.
+pub fn command_block_chrome_spans(
+    blocks: &std::collections::VecDeque<CommandBlock>,
+    display_offset: i32,
+    rows: usize,
+) -> Vec<(usize, usize)> {
+    build_chrome_bands(blocks, display_offset, rows)
+        .into_iter()
+        .map(|b| (b.start_vp, b.end_vp))
+        .collect()
+}
+
+/// Viewport `(start_vp, end_vp, hidden_lines)` spans for all visible folded
+/// command outputs. Thin pure wrapper over [`build_fold_ranges`] for
+/// integration tests.
+pub fn command_block_fold_spans(
+    blocks: &std::collections::VecDeque<CommandBlock>,
+    folds: &FoldState,
+    display_offset: i32,
+    rows: usize,
+) -> Vec<(usize, usize, usize)> {
+    build_fold_ranges(blocks, folds, display_offset, rows)
+        .into_iter()
+        .map(|f| (f.start_vp, f.end_vp, f.hidden_lines))
+        .collect()
+}
+
 impl App {
-    /// The prompt row of the finished command block whose output range contains
-    /// (or whose prompt is at) the current bottom-of-viewport, for the
-    /// fold-toggle keybind. Picks the most recent finished block at or above the
-    /// cursor/viewport so `ToggleFold` collapses "the command I'm looking at".
-    pub(crate) fn foldable_block_at_view(&self) -> Option<i32> {
+    /// Stable [`CommandBlock::id`] of the most recent finished, foldable block
+    /// at or above the bottom of the live viewport, for the `ToggleFold`
+    /// keybind.
+    pub(crate) fn foldable_block_at_view(&self) -> Option<u64> {
+        if self.rows == 0 {
+            return None;
+        }
         let pty = self.pty.as_ref()?;
         let (disp, screen_rows) = {
             let t = pty.term.lock();
             (t.grid().display_offset() as i32, self.rows as i32)
         };
-        // Anchor on the last visible viewport row (absolute).
-        let anchor = disp + screen_rows - 1;
+        // Anchor on the last visible viewport row in grid-Line coordinates:
+        // vp_row = grid_line + disp  =>  grid_line = vp_row - disp.
+        let anchor = (screen_rows - 1) - disp;
         let guard = pty.prompts.lock().ok()?;
         guard
             .blocks
             .iter()
             .rev()
-            .find(|b| b.is_finished() && b.output_row.is_some() && b.prompt_row <= anchor)
-            .map(|b| b.prompt_row)
+            .find(|b| block_output_range(b).is_some() && b.prompt_row <= anchor)
+            .map(|b| b.id)
     }
 
-    /// The prompt row of the finished command block whose gutter (left-margin)
-    /// affordance was clicked at pixel `(x, y)`, if any. The clickable strip is
-    /// the same left-padding column the fold caret glyph is drawn in
-    /// (see [`Self::paint_command_blocks`]), and accepts a click anywhere along
-    /// the block's full row range (not just the caret's own prompt row), so a
-    /// Warp-style "click the block to select its output" gesture works whether
-    /// or not `cards` chrome is on. Returns `None` when badges are disabled,
-    /// the click landed inside the grid proper (not the margin), or no
-    /// finished block's row range covers the clicked row.
-    pub(crate) fn command_block_gutter_click_at(&self, x: f64, y: f64) -> Option<i32> {
-        if self.focused_pane_rect().is_some() {
+    /// Stable [`CommandBlock::id`] of the finished, output-bearing command
+    /// block whose left-margin gutter affordance was clicked at pixel `(x, y)`,
+    /// if any. Rejects split tabs, clicks outside the left margin `[0, pad_l)`,
+    /// and clicks above/below the vertical terminal grid bounds (tab strip, top
+    /// pad, bottom pad, status bar).
+    pub(crate) fn command_block_gutter_click_at(&self, x: f64, y: f64) -> Option<u64> {
+        if self.is_split() || self.focused_pane_rect().is_some() {
             return None;
         }
         let alt = self.term_mode().contains(TermMode::ALT_SCREEN);
@@ -321,19 +394,20 @@ impl App {
             return None;
         }
         let renderer = self.renderer.as_ref()?;
-        let pad_l = renderer.pad_left() as f64;
-        // Only the padding strip immediately left of column 0 is the
-        // affordance; a click inside the grid falls through to normal text
-        // selection (handled by the caller).
-        if !(0.0..pad_l).contains(&x) {
-            return None;
-        }
-        let (_, row) = self.px_to_cell(x, y);
+        let vp_row = gutter_click_viewport_row(
+            x,
+            y,
+            renderer.pad_left() as f64,
+            renderer.pad_top() as f64,
+            self.effective_tab_bar_h() as f64,
+            renderer.cell_metrics().height as f64,
+            self.rows,
+        )?;
         let pty = self.pty.as_ref()?;
         let display_offset = pty.term.lock().grid().display_offset() as i32;
-        let abs_row = row as i32 + display_offset;
+        let grid_line = vp_row as i32 - display_offset;
         let guard = pty.prompts.lock().ok()?;
-        block_at_abs_row(&guard.blocks, abs_row)
+        block_at_abs_row(&guard.blocks, grid_line)
     }
 
     /// Synchronize [`App::fold_state`] with the active tab/pane's
@@ -357,13 +431,12 @@ impl App {
         sync_fold_owner(&mut self.fold_state, &mut self.fold_owner, active_owner);
     }
 
-    /// Select a finished command's output (`output_row + 1 ..= end_row`, the
-    /// lines after its command line through its `D` mark) as one
-    /// `Lines`-granularity selection, for the gutter click-to-select
-    /// affordance. `prompt_row` identifies the block, as returned by
-    /// [`Self::command_block_gutter_click_at`]. Returns `false` (no-op) if the
-    /// block no longer exists, hasn't finished, or has an empty output range.
-    pub(crate) fn select_command_output(&mut self, prompt_row: i32) -> bool {
+    /// Select a finished command's output body (`[output_row.max(prompt_row + 1),
+    /// end_row)`) as one `Lines`-granularity selection, for the gutter
+    /// click-to-select affordance. `block_id` identifies the block, as returned
+    /// by [`Self::command_block_gutter_click_at`]. Returns `false` (no-op) if
+    /// the block no longer exists, hasn't finished, or has an empty output range.
+    pub(crate) fn select_command_output(&mut self, block_id: u64) -> bool {
         let Some(pty) = self.pty.as_ref() else {
             return false;
         };
@@ -371,18 +444,20 @@ impl App {
             let Ok(guard) = pty.prompts.lock() else {
                 return false;
             };
-            let Some(b) = guard.blocks.iter().find(|b| b.prompt_row == prompt_row) else {
+            let Some(b) = guard.blocks.iter().find(|b| b.id == block_id) else {
                 return false;
             };
             let (Some(o), Some(e)) = (b.output_row, b.end_row) else {
                 return false;
             };
-            (o, e)
+            (b.prompt_row, o, e)
         };
         let mut term = pty.term.lock();
         let cols = term.grid().columns();
-        let display_offset = term.grid().display_offset() as i32;
-        let Some((start, end)) = output_selection_points(range.0, range.1, display_offset, cols)
+        let oldest = -(term.grid().history_size() as i32);
+        let newest = term.grid().screen_lines() as i32 - 1;
+        let Some((start, end)) =
+            output_selection_points(range.0, range.1, range.2, cols, oldest, newest)
         else {
             return false;
         };
@@ -401,20 +476,26 @@ impl App {
         use crate::pty::CommandBlock;
         let now = Instant::now();
         let blocks = [
-            // row, output_row, end_row, exit, duration_ms
-            (1_i32, 2, 4, 0_i32, 820_u64),
-            (5, 6, 12, 1, 3400),
-            (13, 14, 18, 0, 64_000),
+            // prompt_row, output_row, end_row, exit, duration_ms
+            (1_i32, 2, 5, 0_i32, 820_u64),
+            (5, 6, 13, 1, 3400),
+            (13, 14, 19, 0, 64_000),
         ];
+        let mut failing_id = None;
         if let Some(pty) = self.pty.as_ref()
             && let Ok(mut g) = pty.prompts.lock()
         {
             for (prow, orow, erow, exit, ms) in blocks {
+                let id = g.alloc_id();
+                if exit != 0 {
+                    failing_id = Some(id);
+                }
                 let started = now
                     .checked_sub(std::time::Duration::from_millis(ms))
                     .unwrap_or(now);
                 g.rows.push_back(prow);
                 g.blocks.push_back(CommandBlock {
+                    id,
                     prompt_row: prow,
                     output_row: Some(orow),
                     end_row: Some(erow),
@@ -430,7 +511,9 @@ impl App {
         // Fold the failing block so the fold overlay is visible too. Done after
         // the `if let` (whose `self.pty` borrow ends at the closing brace of the
         // let-chain) so it does not collide with this `&mut self` access.
-        self.fold_state.toggle(5);
+        if let Some(id) = failing_id {
+            self.fold_state.toggle(id);
+        }
     }
 
     /// Headless capture hook (`GLASSY_IMGDEMO`): synthesise a small RGBA colour
@@ -473,23 +556,23 @@ impl App {
     }
 
     /// Toggle the fold state of the command block currently in view. Bound to the
-    /// `ToggleFold` key action and the command palette. No-op when there is no
-    /// finished, foldable block in view, or when output folding is disabled via
-    /// the `command_fold` config key.
+    /// `ToggleFold` key action and the command palette. No-op in split tabs,
+    /// alt-screen, when there is no finished foldable block in view, or when
+    /// output folding is disabled via `command_blocks = off` / `command_fold`.
     pub(crate) fn toggle_command_fold(&mut self, event_loop: &ActiveEventLoop) {
         let alt = self.term_mode().contains(TermMode::ALT_SCREEN);
-        let (_, show_folds, _) = chrome_enabled(
+        if !can_toggle_command_fold(
             self.config.command_blocks,
             self.config.command_badges,
             self.config.command_fold,
             alt,
-        );
-        if !show_folds {
+            self.is_split(),
+        ) {
             return;
         }
         self.sync_fold_state();
-        if let Some(prompt_row) = self.foldable_block_at_view() {
-            self.fold_state.toggle(prompt_row);
+        if let Some(block_id) = self.foldable_block_at_view() {
+            self.fold_state.toggle(block_id);
             self.force_full_redraw = true;
             self.mark_dirty(event_loop);
         }
@@ -585,34 +668,28 @@ impl App {
             renderer.push_overlay_glyph_px_str(tx, ty, &summary, gui::fg_dim());
         }
 
-        // 2) Exit-status badges: a right-aligned chip on each prompt row.
+        // 2) Exit-status badges and/or fold carets on each finished prompt row.
         for b in badges {
             if b.vp_row >= rows {
                 continue;
             }
             let y = b.vp_row as f32 * chh + pad_t + goy;
-            // Fold caret: draw in the left margin ONLY when enough room exists
-            // strictly left of column 0 (and any card left rail); otherwise
-            // prefix it inline to the right-aligned badge chip.
-            let badge_label: std::borrow::Cow<'_, str> = if b.foldable {
-                let caret = if b.folded { '\u{25B8}' } else { '\u{25BE}' }; // ▸ / ▾
-                match caret_placement {
-                    FoldCaretPlacement::LeftGutter { x } => {
-                        renderer.push_overlay_glyph_px(x, y.round(), caret, gui::fg_dim());
-                        std::borrow::Cow::Borrowed(&b.text)
-                    }
-                    FoldCaretPlacement::InlineWithBadge => {
-                        std::borrow::Cow::Owned(format!("{caret} {}", b.text))
-                    }
-                }
-            } else {
-                std::borrow::Cow::Borrowed(&b.text)
-            };
-            // Right-aligned badge text inside the grid's right edge, clamped
-            // within the surface while never crossing left of `pad_left`.
-            let w = renderer.text_width_px(&badge_label);
-            let bx = command_block_badge_x(pad_l, grid_w, sw as f32, w, cw);
-            renderer.push_overlay_glyph_px_str(bx.round(), y.round(), &badge_label, b.color);
+            let plan = plan_prompt_row_render(&b.text, b.foldable, b.folded, caret_placement);
+            if let Some((x, caret)) = plan.gutter_caret {
+                renderer.push_overlay_glyph_px(x, y.round(), caret, gui::fg_dim());
+            }
+            if let Some(right_text) = plan.right_text {
+                // Right-aligned badge or standalone caret inside the grid's right
+                // edge, clamped within the surface without crossing `pad_left`.
+                let w = renderer.text_width_px(&right_text);
+                let bx = command_block_badge_x(pad_l, grid_w, sw as f32, w, cw);
+                let col = if plan.use_dim_color_for_right {
+                    gui::fg_dim()
+                } else {
+                    b.color
+                };
+                renderer.push_overlay_glyph_px_str(bx.round(), y.round(), &right_text, col);
+            }
         }
     }
 }
@@ -737,54 +814,135 @@ pub fn sync_fold_owner(
     }
 }
 
-/// The prompt row of the finished command block (if any) whose row range
-/// (`prompt_row..=end_row`) contains the absolute grid row `abs_row`. Pure row
-/// math split out from [`App::command_block_gutter_click_at`] so it is
-/// unit-testable without a live renderer/pty.
-pub(crate) fn block_at_abs_row(
+/// Pure render plan for the gutter caret and right-aligned text on one finished
+/// command's prompt row. Split out from [`App::paint_command_blocks`] so the
+/// badge/no-badge × wide/narrow left-padding matrix is directly testable.
+#[derive(Clone, PartialEq, Debug)]
+pub struct PromptRowRender {
+    pub gutter_caret: Option<(f32, char)>,
+    pub right_text: Option<String>,
+    pub use_dim_color_for_right: bool,
+}
+
+/// Plan the left-gutter fold caret and right-aligned chip text for one prompt
+/// row given its badge label, foldability, fold state, and caret placement.
+pub fn plan_prompt_row_render(
+    badge_text: &str,
+    foldable: bool,
+    folded: bool,
+    caret_placement: FoldCaretPlacement,
+) -> PromptRowRender {
+    if foldable {
+        let caret = if folded { '\u{25B8}' } else { '\u{25BE}' }; // ▸ / ▾
+        match caret_placement {
+            FoldCaretPlacement::LeftGutter { x } => PromptRowRender {
+                gutter_caret: Some((x, caret)),
+                right_text: (!badge_text.is_empty()).then(|| badge_text.to_string()),
+                use_dim_color_for_right: false,
+            },
+            FoldCaretPlacement::InlineWithBadge => {
+                if badge_text.is_empty() {
+                    PromptRowRender {
+                        gutter_caret: None,
+                        right_text: Some(caret.to_string()),
+                        use_dim_color_for_right: true,
+                    }
+                } else {
+                    PromptRowRender {
+                        gutter_caret: None,
+                        right_text: Some(format!("{caret} {badge_text}")),
+                        use_dim_color_for_right: false,
+                    }
+                }
+            }
+        }
+    } else {
+        PromptRowRender {
+            gutter_caret: None,
+            right_text: (!badge_text.is_empty()).then(|| badge_text.to_string()),
+            use_dim_color_for_right: false,
+        }
+    }
+}
+
+/// Map a window pixel coordinate `(x, y)` in the left-margin gutter to its
+/// 0-based viewport row, rejecting clicks outside `[0, pad_l)` horizontally OR
+/// outside `[pad_t + grid_origin_y, pad_t + grid_origin_y + rows * cell_h)`
+/// vertically (tab strip, top/bottom padding, status bar, negative or
+/// non-finite coordinates).
+pub fn gutter_click_viewport_row(
+    x: f64,
+    y: f64,
+    pad_l: f64,
+    pad_t: f64,
+    grid_origin_y: f64,
+    cell_h: f64,
+    rows: usize,
+) -> Option<usize> {
+    if rows == 0
+        || !x.is_finite()
+        || !y.is_finite()
+        || !pad_l.is_finite()
+        || !pad_t.is_finite()
+        || !grid_origin_y.is_finite()
+        || !cell_h.is_finite()
+        || pad_l <= 0.0
+        || cell_h <= 0.0
+    {
+        return None;
+    }
+    if !(0.0..pad_l).contains(&x) {
+        return None;
+    }
+    let grid_top = pad_t + grid_origin_y;
+    let grid_bottom = grid_top + rows as f64 * cell_h;
+    if !(grid_top..grid_bottom).contains(&y) {
+        return None;
+    }
+    Some((((y - grid_top) / cell_h).floor() as usize).min(rows - 1))
+}
+
+/// Stable [`CommandBlock::id`] of the finished, output-bearing command block
+/// (if any) whose half-open chrome range [`block_chrome_range`] contains
+/// `grid_line`. Pure row math split out from
+/// [`App::command_block_gutter_click_at`] so it is directly testable.
+pub fn block_at_abs_row(
     blocks: &std::collections::VecDeque<CommandBlock>,
-    abs_row: i32,
-) -> Option<i32> {
-    blocks
-        .iter()
-        .rev()
-        .find(|b| {
-            b.is_finished()
-                && b.output_row.is_some()
-                && abs_row >= b.prompt_row
-                && abs_row <= b.end_row.unwrap_or(i32::MIN)
-        })
-        .map(|b| b.prompt_row)
+    grid_line: i32,
+) -> Option<u64> {
+    blocks.iter().enumerate().rev().find_map(|(idx, b)| {
+        block_output_range(b)?;
+        let (start, end) = block_chrome_range(blocks, idx)?;
+        (start..end).contains(&grid_line).then_some(b.id)
+    })
 }
 
 /// Compute the `(start, end)` grid points for a `Lines`-granularity selection
-/// spanning a finished command's output body (`output_row + 1 ..= end_row`),
-/// translating the stored ABSOLUTE rows to the live-viewport `Line` coordinates
-/// `Selection` uses. Returns `None` for an empty output range (the command
-/// produced no output) or a zero-width grid.
-///
-/// The translation is TWO steps, matching `App::grid_point` / alacritty's
-/// `viewport_to_point`: first absolute → viewport (`abs - display_offset`, the
-/// inverse of the gutter click's `viewport + display_offset`), then viewport →
-/// `Line` (another `- display_offset`). Composing both is equivalent to
-/// subtracting `2 * display_offset`. Doing only one subtraction lands the
-/// selection on the wrong rows whenever the user has scrolled
-/// (`display_offset != 0`).
-pub(crate) fn output_selection_points(
+/// spanning a finished command's output body (`[output_row.max(prompt_row + 1),
+/// end_row)`), clamped to the live grid's `[oldest_line, newest_line]` range.
+/// Returns `None` for an empty output range or a zero-width grid.
+pub fn output_selection_points(
+    prompt_row: i32,
     output_row: i32,
     end_row: i32,
-    display_offset: i32,
     cols: usize,
+    oldest_line: i32,
+    newest_line: i32,
 ) -> Option<(Point, Point)> {
-    if end_row <= output_row || cols == 0 {
+    if cols == 0 {
         return None;
     }
-    // abs -> viewport -> Line (two `- display_offset` steps).
-    let start_vp = output_row + 1 - display_offset;
-    let end_vp = end_row - display_offset;
-    let start = Point::new(Line(start_vp - display_offset), Column(0));
-    let end = Point::new(Line(end_vp - display_offset), Column(cols - 1));
-    Some((start, end))
+    let start = output_row
+        .max(prompt_row.saturating_add(1))
+        .max(oldest_line);
+    let end_incl = end_row.checked_sub(1)?.min(newest_line);
+    if end_incl < start {
+        return None;
+    }
+    Some((
+        Point::new(Line(start), Column(0)),
+        Point::new(Line(end_incl), Column(cols - 1)),
+    ))
 }
 
 /// Convert HSV (hue 0..360, saturation/value 0..1) to an sRGB `(r, g, b)` triple
@@ -815,8 +973,15 @@ mod tests {
     use std::collections::VecDeque;
     use std::time::Duration;
 
-    fn block(prow: i32, orow: Option<i32>, erow: Option<i32>, exit: Option<i32>) -> CommandBlock {
+    fn block(
+        id: u64,
+        prow: i32,
+        orow: Option<i32>,
+        erow: Option<i32>,
+        exit: Option<i32>,
+    ) -> CommandBlock {
         CommandBlock {
+            id,
             prompt_row: prow,
             output_row: orow,
             end_row: erow,
@@ -849,38 +1014,63 @@ mod tests {
     }
 
     #[test]
-    fn badges_skip_running_and_offscreen_blocks() {
+    fn badges_skip_running_and_offscreen_blocks_and_respect_scroll_sign() {
         let mut blocks = VecDeque::new();
-        // Finished, in view.
-        blocks.push_back(block(2, Some(3), Some(6), Some(0)));
+        // Finished, in view at display_offset = 0.
+        blocks.push_back(block(1, 2, Some(3), Some(6), Some(0)));
         // Still running (no end row) → no badge.
-        blocks.push_back(block(8, Some(9), None, None));
-        // Finished but scrolled off the top (row < display_offset) → no badge.
-        blocks.push_back(block(-5, Some(-4), Some(-1), Some(1)));
+        blocks.push_back(block(2, 8, Some(9), None, None));
+        // Finished in scrollback (negative Line) → hidden at offset 0, visible at offset 6.
+        blocks.push_back(block(3, -5, Some(-4), Some(-1), Some(1)));
         let folds = FoldState::default();
-        let badges = build_badges(&blocks, &folds, 0, 24);
+        let badges = build_badges(&blocks, &folds, 0, 24, true, true);
         assert_eq!(
             badges.len(),
             1,
-            "only the in-view finished block gets a badge"
+            "only the in-view finished block gets a badge at offset 0"
         );
         assert_eq!(badges[0].vp_row, 2);
         assert!(badges[0].foldable);
+
+        // Scrolling UP 6 lines (`display_offset = 6`) brings row -5 to vp_row = 1
+        // and moves row 2 down to vp_row = 8.
+        let scrolled = build_badges(&blocks, &folds, 6, 24, true, true);
+        assert_eq!(scrolled.len(), 2);
+        assert_eq!(scrolled[0].vp_row, 8);
+        assert_eq!(scrolled[1].vp_row, 1);
+    }
+
+    #[test]
+    fn badges_fold_only_mode_emits_caret_without_exit_badge() {
+        let mut blocks = VecDeque::new();
+        // Foldable block (has output lines 3..6).
+        blocks.push_back(block(10, 2, Some(3), Some(6), Some(1)));
+        // No-output block (output_row == end_row == 7) → not foldable.
+        blocks.push_back(block(11, 6, Some(7), Some(7), Some(0)));
+        let mut folds = FoldState::default();
+        folds.toggle(10);
+
+        let badges = build_badges(&blocks, &folds, 0, 24, false, true);
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges[0].vp_row, 2);
+        assert!(badges[0].text.is_empty(), "must not leak exit badge text");
+        assert!(badges[0].foldable);
+        assert!(badges[0].folded);
     }
 
     #[test]
     fn badge_text_marks_success_and_failure() {
         let mut blocks = VecDeque::new();
-        let mut ok = block(0, Some(1), Some(3), Some(0));
+        let mut ok = block(1, 0, Some(1), Some(3), Some(0));
         ok.started_at = Some(Instant::now() - Duration::from_millis(1500));
         ok.ended_at = Some(Instant::now());
-        let mut bad = block(4, Some(5), Some(7), Some(2));
+        let mut bad = block(2, 4, Some(5), Some(7), Some(2));
         bad.started_at = Some(Instant::now() - Duration::from_millis(1500));
         bad.ended_at = Some(Instant::now());
         blocks.push_back(ok);
         blocks.push_back(bad);
         let folds = FoldState::default();
-        let badges = build_badges(&blocks, &folds, 0, 24);
+        let badges = build_badges(&blocks, &folds, 0, 24, true, true);
         assert!(badges[0].text.starts_with('\u{2713}'), "success uses ✓");
         assert!(badges[1].text.starts_with('\u{2717}'), "failure uses ✗");
         assert!(badges[1].text.contains('2'), "failure shows the exit code");
@@ -889,44 +1079,51 @@ mod tests {
     #[test]
     fn fold_ranges_cover_output_body() {
         let mut blocks = VecDeque::new();
-        // prompt 2, output 3, end 8 → hides rows 4..8 (5 lines).
-        blocks.push_back(block(2, Some(3), Some(8), Some(0)));
+        // prompt 2, output 3, end 8 → hides rows 3..8 (5 lines), keeping prompt 2 and D-row 8 visible.
+        blocks.push_back(block(42, 2, Some(3), Some(8), Some(0)));
         let mut folds = FoldState::default();
-        folds.toggle(2);
+        folds.toggle(42);
         let ranges = build_fold_ranges(&blocks, &folds, 0, 24);
         assert_eq!(ranges.len(), 1);
-        assert_eq!(ranges[0].start_vp, 4);
+        assert_eq!(ranges[0].start_vp, 3);
         assert_eq!(ranges[0].end_vp, 8);
-        assert_eq!(ranges[0].hidden_lines, 4);
+        assert_eq!(ranges[0].hidden_lines, 5);
     }
 
     #[test]
     fn fold_ranges_empty_when_nothing_folded() {
         let mut blocks = VecDeque::new();
-        blocks.push_back(block(2, Some(3), Some(8), Some(0)));
+        blocks.push_back(block(1, 2, Some(3), Some(8), Some(0)));
         let folds = FoldState::default();
         assert!(build_fold_ranges(&blocks, &folds, 0, 24).is_empty());
     }
 
     #[test]
-    fn chrome_bands_span_whole_finished_block() {
+    fn chrome_bands_span_finished_blocks_without_overlapping_next_prompt() {
         let mut blocks = VecDeque::new();
-        // prompt 2, end 8 → band covers rows 2..=8 (inclusive of the D-mark row).
-        blocks.push_back(block(2, Some(3), Some(8), Some(0)));
+        // Adjacent zsh-style blocks where `D` and the next `A` share the same row:
+        // cmd1: prompt 2, output 3, end 8 → [2, 8)
+        // cmd2 (no output): prompt 8, output 9, end 9 → [8, 9) (1-row card)
+        // cmd3: prompt 9, output 10, end 13 → [9, 13)
+        blocks.push_back(block(1, 2, Some(3), Some(8), Some(0)));
+        blocks.push_back(block(2, 8, Some(9), Some(9), Some(0)));
+        blocks.push_back(block(3, 9, Some(10), Some(13), Some(2)));
         let bands = build_chrome_bands(&blocks, 0, 24);
-        assert_eq!(bands.len(), 1);
-        assert_eq!(bands[0].start_vp, 2);
-        assert_eq!(bands[0].end_vp, 9);
+        assert_eq!(bands.len(), 3);
+        assert_eq!((bands[0].start_vp, bands[0].end_vp), (2, 8));
+        assert_eq!((bands[1].start_vp, bands[1].end_vp), (8, 9));
+        assert_eq!((bands[2].start_vp, bands[2].end_vp), (9, 13));
         assert_eq!(bands[0].accent, color::success());
+        assert_eq!(bands[2].accent, color::danger());
     }
 
     #[test]
     fn chrome_bands_skip_running_blocks_and_use_failure_accent() {
         let mut blocks = VecDeque::new();
         // Still running (no end row) → no band.
-        blocks.push_back(block(0, Some(1), None, None));
+        blocks.push_back(block(1, 0, Some(1), None, None));
         // Finished with a non-zero exit → failure accent.
-        blocks.push_back(block(2, Some(3), Some(5), Some(1)));
+        blocks.push_back(block(2, 2, Some(3), Some(5), Some(1)));
         let bands = build_chrome_bands(&blocks, 0, 24);
         assert_eq!(bands.len(), 1, "the running block gets no band");
         assert_eq!(bands[0].accent, color::danger());
@@ -935,17 +1132,17 @@ mod tests {
     #[test]
     fn chrome_bands_clamp_to_viewport() {
         let mut blocks = VecDeque::new();
-        // Block spans rows -3..=10; a display_offset of 5 puts its start above
-        // the top of the viewport, so the band clamps to start at row 0.
-        blocks.push_back(block(-3, Some(-2), Some(10), Some(0)));
+        // Block in scrollback spans [-10, -2); with display_offset = 5,
+        // vp = line + 5 puts it at [-5, 3) → clamped to [0, 3).
+        blocks.push_back(block(1, -10, Some(-9), Some(-2), Some(0)));
         let bands = build_chrome_bands(&blocks, 5, 24);
         assert_eq!(bands.len(), 1);
         assert_eq!(bands[0].start_vp, 0, "clamped at the top of the viewport");
-        assert_eq!(bands[0].end_vp, 6); // (10 + 1 - 5)
+        assert_eq!(bands[0].end_vp, 3);
 
         // A block extending past the bottom of a short viewport clamps there too.
         let mut blocks_bottom = VecDeque::new();
-        blocks_bottom.push_back(block(20, Some(21), Some(30), Some(0)));
+        blocks_bottom.push_back(block(2, 20, Some(21), Some(30), Some(0)));
         let bands_bottom = build_chrome_bands(&blocks_bottom, 0, 24);
         assert_eq!(bands_bottom.len(), 1);
         assert_eq!(bands_bottom[0].start_vp, 20);
@@ -958,45 +1155,191 @@ mod tests {
     #[test]
     fn block_at_abs_row_finds_containing_finished_block() {
         let mut blocks = VecDeque::new();
-        blocks.push_back(block(2, Some(3), Some(8), Some(0)));
-        blocks.push_back(block(10, Some(11), None, None)); // still running
-        // Inside the first block's range.
-        assert_eq!(block_at_abs_row(&blocks, 2), Some(2));
-        assert_eq!(block_at_abs_row(&blocks, 5), Some(2));
-        assert_eq!(block_at_abs_row(&blocks, 8), Some(2));
-        // Just outside the range.
-        assert_eq!(block_at_abs_row(&blocks, 9), None);
+        blocks.push_back(block(10, 2, Some(3), Some(8), Some(0)));
+        // No-output finished block on row 8 (not selectable).
+        blocks.push_back(block(11, 8, Some(9), Some(9), Some(0)));
+        // Still-running block starting on row 10.
+        blocks.push_back(block(12, 10, Some(11), None, None));
+        // Inside the first block's half-open chrome range [2, 8).
+        assert_eq!(block_at_abs_row(&blocks, 2), Some(10));
+        assert_eq!(block_at_abs_row(&blocks, 5), Some(10));
+        assert_eq!(block_at_abs_row(&blocks, 7), Some(10));
+        // Row 8 is the next prompt's D/A row (no output) → excluded from block 10.
+        assert_eq!(block_at_abs_row(&blocks, 8), None);
         // Inside the still-running block's rows: not finished, so no match.
         assert_eq!(block_at_abs_row(&blocks, 11), None);
     }
 
     #[test]
     fn output_selection_points_covers_output_body() {
-        // prompt 2, output 3, end 8, no scroll, 40-col grid → selects rows 4..=8.
-        let (start, end) = output_selection_points(3, 8, 0, 40).expect("some range");
-        assert_eq!(start, Point::new(Line(4), Column(0)));
-        assert_eq!(end, Point::new(Line(8), Column(39)));
+        // prompt 2, output 3, end 8, 40-col grid → selects rows 3..=7 (excluding prompt 2 and next prompt 8).
+        let (start, end) = output_selection_points(2, 3, 8, 40, -100, 23).expect("some range");
+        assert_eq!(start, Point::new(Line(3), Column(0)));
+        assert_eq!(end, Point::new(Line(7), Column(39)));
     }
 
     #[test]
-    fn output_selection_points_applies_display_offset_twice_when_scrolled() {
-        // REGRESSION: the abs->Line conversion is two `- display_offset` steps
-        // (abs->viewport, viewport->Line). With the user scrolled up 5 lines, an
-        // output body at absolute rows 4..=8 must resolve to Lines shifted by
-        // 2*5 = 10, not just 5 — otherwise a historical block's output selects the
-        // wrong rows. start = 3 + 1 - 2*5 = -6; end = 8 - 2*5 = -2.
-        let (start, end) = output_selection_points(3, 8, 5, 40).expect("some range");
-        assert_eq!(start, Point::new(Line(-6), Column(0)));
-        assert_eq!(end, Point::new(Line(-2), Column(39)));
+    fn output_selection_points_uses_grid_lines_and_clamps_to_history() {
+        // Block in scrollback: prompt -10, output -9, end -5 → Lines -9..=-6 directly
+        // (no display_offset subtraction needed because CommandBlock stores grid Lines).
+        let (start, end) = output_selection_points(-10, -9, -5, 40, -25, 23).expect("some range");
+        assert_eq!(start, Point::new(Line(-9), Column(0)));
+        assert_eq!(end, Point::new(Line(-6), Column(39)));
+
+        // Partial eviction at the top of history clamps start to `oldest_line`.
+        let (start, end) = output_selection_points(-30, -29, -22, 40, -25, 23).expect("clamped");
+        assert_eq!(start, Point::new(Line(-25), Column(0)));
+        assert_eq!(end, Point::new(Line(-23), Column(39)));
     }
 
     #[test]
     fn output_selection_points_rejects_empty_or_zero_width() {
         // Empty output (command produced nothing between output_row and end_row).
-        assert!(output_selection_points(5, 5, 0, 40).is_none());
-        assert!(output_selection_points(6, 5, 0, 40).is_none());
+        assert!(output_selection_points(4, 5, 5, 40, -100, 23).is_none());
+        assert!(output_selection_points(5, 6, 5, 40, -100, 23).is_none());
         // Zero columns (no live grid) is never selectable.
-        assert!(output_selection_points(3, 8, 0, 0).is_none());
+        assert!(output_selection_points(2, 3, 8, 0, -100, 23).is_none());
+        // Entirely above retained history.
+        assert!(output_selection_points(-30, -29, -25, 40, -25, 23).is_none());
+    }
+
+    #[test]
+    fn can_toggle_command_fold_blocks_splits_alt_screen_and_disabled_modes() {
+        // Split tabs ALWAYS disallow ToggleFold.
+        assert!(!can_toggle_command_fold(
+            CommandBlocksMode::Cards,
+            true,
+            true,
+            false,
+            true
+        ));
+        assert!(!can_toggle_command_fold(
+            CommandBlocksMode::Badges,
+            false,
+            true,
+            false,
+            true
+        ));
+        // Single-pane primary with folding enabled (with or without badges) allows it.
+        assert!(can_toggle_command_fold(
+            CommandBlocksMode::Badges,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(can_toggle_command_fold(
+            CommandBlocksMode::Cards,
+            true,
+            true,
+            false,
+            false
+        ));
+        // Alt-screen, Off mode, or command_fold=false disallow it.
+        assert!(!can_toggle_command_fold(
+            CommandBlocksMode::Cards,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(!can_toggle_command_fold(
+            CommandBlocksMode::Off,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!can_toggle_command_fold(
+            CommandBlocksMode::Badges,
+            true,
+            false,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn gutter_click_viewport_row_enforces_horizontal_and_vertical_grid_bounds() {
+        // pad_l=12, pad_t=8, tab_bar=32 => grid_top=40, 10 rows * 20px => grid_bottom=240.
+        assert_eq!(
+            gutter_click_viewport_row(4.0, 40.0, 12.0, 8.0, 32.0, 20.0, 10),
+            Some(0)
+        );
+        assert_eq!(
+            gutter_click_viewport_row(11.9, 239.9, 12.0, 8.0, 32.0, 20.0, 10),
+            Some(9)
+        );
+        // Reject tab strip, top padding, bottom padding / status bar.
+        assert_eq!(
+            gutter_click_viewport_row(4.0, 10.0, 12.0, 8.0, 32.0, 20.0, 10),
+            None
+        );
+        assert_eq!(
+            gutter_click_viewport_row(4.0, 39.99, 12.0, 8.0, 32.0, 20.0, 10),
+            None
+        );
+        assert_eq!(
+            gutter_click_viewport_row(4.0, 240.0, 12.0, 8.0, 32.0, 20.0, 10),
+            None
+        );
+        // Reject negative x, grid interior, zero/degenerate geometry, and non-finite inputs.
+        assert_eq!(
+            gutter_click_viewport_row(-0.1, 100.0, 12.0, 8.0, 32.0, 20.0, 10),
+            None
+        );
+        assert_eq!(
+            gutter_click_viewport_row(12.0, 100.0, 12.0, 8.0, 32.0, 20.0, 10),
+            None
+        );
+        assert_eq!(
+            gutter_click_viewport_row(4.0, 100.0, 12.0, 8.0, 32.0, 20.0, 0),
+            None
+        );
+        assert_eq!(
+            gutter_click_viewport_row(f64::NAN, 100.0, 12.0, 8.0, 32.0, 20.0, 10),
+            None
+        );
+    }
+
+    #[test]
+    fn plan_prompt_row_render_handles_badgeless_and_badged_carets() {
+        // Badgeless + foldable + wide gutter → left caret, no right text.
+        assert_eq!(
+            plan_prompt_row_render("", true, false, FoldCaretPlacement::LeftGutter { x: 2.0 }),
+            PromptRowRender {
+                gutter_caret: Some((2.0, '\u{25BE}')),
+                right_text: None,
+                use_dim_color_for_right: false,
+            }
+        );
+        // Badgeless + foldable + narrow gutter → standalone dim caret on right.
+        assert_eq!(
+            plan_prompt_row_render("", true, true, FoldCaretPlacement::InlineWithBadge),
+            PromptRowRender {
+                gutter_caret: None,
+                right_text: Some("\u{25B8}".to_string()),
+                use_dim_color_for_right: true,
+            }
+        );
+        // Badged + foldable + narrow gutter → prefixed caret + badge in status color.
+        assert_eq!(
+            plan_prompt_row_render("✓ 1.2s", true, false, FoldCaretPlacement::InlineWithBadge),
+            PromptRowRender {
+                gutter_caret: None,
+                right_text: Some("\u{25BE} ✓ 1.2s".to_string()),
+                use_dim_color_for_right: false,
+            }
+        );
+        // Not foldable + badged → badge only.
+        assert_eq!(
+            plan_prompt_row_render("✓", false, false, FoldCaretPlacement::LeftGutter { x: 2.0 }),
+            PromptRowRender {
+                gutter_caret: None,
+                right_text: Some("✓".to_string()),
+                use_dim_color_for_right: false,
+            }
+        );
     }
 
     #[test]

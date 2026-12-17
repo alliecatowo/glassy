@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
@@ -27,9 +27,12 @@ use alacritty_terminal::tty::Shell;
 use alacritty_terminal::vte::ansi::CursorShape;
 
 use glassy::app::{
-    CommandBlocksMode, FoldCaretPlacement, FoldState, apply_command_blocks_reload,
-    command_block_badge_x, command_block_left_rail_span, command_blocks_chrome_enabled,
-    fold_caret_placement, fold_caret_placement_with_rail, sync_fold_owner,
+    CommandBlocksMode, FoldCaretPlacement, FoldState, PromptRowRender, apply_command_blocks_reload,
+    can_toggle_command_fold, command_block_at_grid_line, command_block_badge_x,
+    command_block_chrome_spans, command_block_fold_spans, command_block_left_rail_span,
+    command_block_output_selection_points, command_blocks_chrome_enabled, fold_caret_placement,
+    fold_caret_placement_with_rail, gutter_click_viewport_row, plan_prompt_row_render,
+    sync_fold_owner,
 };
 use glassy::config::parse_settings_str;
 use glassy::pty::{EventProxy, Pty, UserEvent};
@@ -199,6 +202,26 @@ impl SyntheticPty {
         lines.join("\n")
     }
 
+    fn grid_line_text(&self, line: Line) -> String {
+        let term = self.pty.term.lock();
+        let grid = term.grid();
+        let cols = grid.columns();
+        let mut s = String::with_capacity(cols);
+        for c in 0..cols {
+            let cell = &grid[Point::new(line, Column(c))];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            s.push(cell.c);
+            if let Some(zw) = cell.zerowidth() {
+                for &z in zw {
+                    s.push(z);
+                }
+            }
+        }
+        s.trim_end().to_string()
+    }
+
     fn wait_for_text(&mut self, needle: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
@@ -272,7 +295,15 @@ fn command_blocks_clear_on_primary_erase_preserve_scrollback_and_survive_alt_scr
     let gen1 = {
         let p = sess.pty.prompts.lock().unwrap();
         assert_eq!(p.blocks.len(), 1);
-        assert_eq!(p.blocks[0].exit_code, Some(0));
+        let b = &p.blocks[0];
+        assert_eq!(b.exit_code, Some(0));
+        let orow = b.output_row.expect("block 1 should record output_row");
+        let erow = b.end_row.expect("block 1 should record end_row");
+        assert!(
+            b.prompt_row < orow && orow < erow,
+            "block 1 must have non-degenerate scrolled geometry, got prompt={} output={orow} end={erow}",
+            b.prompt_row
+        );
         p.generation
     };
 
@@ -788,4 +819,322 @@ fn command_blocks_live_config_reload_and_fold_owner_sync() {
     assert!(sync_fold_owner(&mut folds, &mut owner, (2, 0x2000, 1)));
     assert!(!folds.any());
     assert_eq!(owner, (2, 0x2000, 1));
+}
+
+#[test]
+fn command_blocks_scroll_alignment_below_and_at_scrollback_cap_and_cards_non_overlap() {
+    let env = IsolatedEnv::new("scroll-cap-cards");
+    let script = concat!(
+        "stty -echo 2>/dev/null || true;",
+        "i=1; while [ \"$i\" -le 40 ]; do printf 'FILL-%02d\\n' \"$i\"; i=$((i + 1)); done;",
+        "printf '\\033]133;A\\007P1$ \\033]133;B\\007cmd1\\033]133;C\\007\\nOUT1-A\\nOUT1-B\\nOUT1-C\\n\\033]133;D;0\\007';",
+        "printf '\\033]133;A\\007P2$ \\033]133;B\\007true\\033]133;C\\007\\n\\033]133;D;0\\007';",
+        "printf '\\033]133;A\\007P3$ \\033]133;B\\007cmd3\\033]133;C\\007\\nOUT3-A\\nOUT3-B\\n\\033]133;D;2\\007';",
+        "printf 'CAP_READY1\\n'; read d1;",
+        "j=1; while [ \"$j\" -le 14 ]; do printf 'MORE-%02d\\n' \"$j\"; j=$((j + 1)); done;",
+        "printf 'CAP_READY2\\n'"
+    );
+    let mut sess = SyntheticPty::spawn_sh(&env, script, 80, 10, 25);
+
+    assert!(sess.wait_for_text("CAP_READY1", Duration::from_secs(5)));
+    assert_eq!(
+        sess.pty.term.lock().grid().history_size(),
+        25,
+        "40 filler lines must saturate the 25-line scrollback cap"
+    );
+
+    let (cmd1_id, cmd3_id) = {
+        let p = sess.pty.prompts.lock().unwrap();
+        assert_eq!(p.blocks.len(), 3, "expected 3 recorded command blocks");
+        let (c1, c2, c3) = (&p.blocks[0], &p.blocks[1], &p.blocks[2]);
+        let (c1_out, c1_end) = (c1.output_row.unwrap(), c1.end_row.unwrap());
+        let (c2_out, c2_end) = (c2.output_row.unwrap(), c2.end_row.unwrap());
+        let (c3_out, c3_end) = (c3.output_row.unwrap(), c3.end_row.unwrap());
+
+        assert!(c1.prompt_row < c1_out && c1_out < c1_end);
+        assert!(c2.prompt_row < c2_end && c2_out == c2_end);
+        assert!(c3.prompt_row < c3_out && c3_out < c3_end);
+        assert_eq!(c1.end_row, Some(c2.prompt_row));
+        assert_eq!(c2.end_row, Some(c3.prompt_row));
+        assert_eq!(c1.exit_code, Some(0));
+        assert_eq!(c2.exit_code, Some(0));
+        assert_eq!(c3.exit_code, Some(2));
+
+        // Cards chrome bands must never overlap into the next command, and
+        // no-output cmd2 still gets a 1-row card on its own prompt row.
+        let spans = command_block_chrome_spans(&p.blocks, 0, 10);
+        assert_eq!(spans.len(), 3);
+        assert!(spans[0].1 <= spans[1].0, "card 1 must not overlap card 2");
+        assert!(spans[1].1 <= spans[2].0, "card 2 must not overlap card 3");
+        assert_eq!(
+            spans[1].1 - spans[1].0,
+            1,
+            "no-output command gets a 1-row card"
+        );
+
+        // Output selection excludes prompt row and excludes the next prompt row.
+        let (sel_start, sel_end) =
+            command_block_output_selection_points(c1.prompt_row, c1_out, c1_end, 80, -25, 9)
+                .expect("cmd1 output should be selectable");
+        assert_eq!(sel_start, Point::new(Line(c1_out), Column(0)));
+        assert_eq!(sel_end, Point::new(Line(c1_end - 1), Column(79)));
+        assert!(
+            command_block_output_selection_points(c2.prompt_row, c2_out, c2_end, 80, -25, 9)
+                .is_none(),
+            "no-output command must have no selectable output range"
+        );
+
+        (c1.id, c3.id)
+    };
+
+    // Fold cmd1 by its stable id BEFORE pushing more scrolled lines at the cap.
+    let mut folds = FoldState::default();
+    assert!(folds.toggle(cmd1_id));
+
+    // Push 15 more scrolled lines AT THE CAP (`history_size()` stays 25).
+    sess.pty.write(b"\n".to_vec());
+    assert!(sess.wait_for_text("CAP_READY2", Duration::from_secs(5)));
+    assert!(sess.wait_for_exit(Duration::from_secs(5)));
+    assert_eq!(
+        sess.pty.term.lock().grid().history_size(),
+        25,
+        "history_size must stay at cap 25 after extra output"
+    );
+
+    let (c1_prompt, c1_out, c1_end, c2_prompt, c3_prompt) = {
+        let p = sess.pty.prompts.lock().unwrap();
+        assert_eq!(p.blocks.len(), 3);
+        let (c1, c2, c3) = (&p.blocks[0], &p.blocks[1], &p.blocks[2]);
+        assert_eq!(c1.id, cmd1_id);
+        assert_eq!(c3.id, cmd3_id);
+        assert!(
+            c1.prompt_row < 0,
+            "cmd1 must have shifted into negative scrollback at cap, got {}",
+            c1.prompt_row
+        );
+        assert_eq!(c1.end_row, Some(c2.prompt_row));
+        assert_eq!(c2.end_row, Some(c3.prompt_row));
+        (
+            c1.prompt_row,
+            c1.output_row.unwrap(),
+            c1.end_row.unwrap(),
+            c2.prompt_row,
+            c3.prompt_row,
+        )
+    };
+
+    // Real `Term::grid()` lines at the shifted negative coordinates must match exact text.
+    assert!(
+        sess.grid_line_text(Line(c1_prompt)).contains("P1$ cmd1"),
+        "Line({c1_prompt}) should hold cmd1 prompt, got {:?}",
+        sess.grid_line_text(Line(c1_prompt))
+    );
+    assert!(
+        sess.grid_line_text(Line(c1_out)).contains("OUT1-A"),
+        "Line({c1_out}) should hold cmd1 first output line, got {:?}",
+        sess.grid_line_text(Line(c1_out))
+    );
+    assert!(
+        sess.grid_line_text(Line(c2_prompt)).contains("P2$ true"),
+        "Line({c2_prompt}) should hold cmd2 prompt, got {:?}",
+        sess.grid_line_text(Line(c2_prompt))
+    );
+    assert!(
+        sess.grid_line_text(Line(c3_prompt)).contains("P3$ cmd3"),
+        "Line({c3_prompt}) should hold cmd3 prompt, got {:?}",
+        sess.grid_line_text(Line(c3_prompt))
+    );
+
+    // Scroll display upward by 12 lines (`Scroll::Delta(12)`): cmd3 moves into `0..10`
+    // and matches the exact visible viewport row `prompt_row + display_offset`.
+    {
+        let mut term = sess.pty.term.lock();
+        term.scroll_display(Scroll::Delta(12));
+        assert_eq!(term.grid().display_offset(), 12);
+    }
+    let vp_c3 = c3_prompt + 12;
+    assert!(
+        (0..10).contains(&vp_c3),
+        "Scroll::Delta(12) must place cmd3 in viewport 0..10, got {vp_c3}"
+    );
+    let screen12: Vec<String> = sess.screen_text().lines().map(str::to_string).collect();
+    assert!(
+        screen12[vp_c3 as usize].contains("P3$ cmd3"),
+        "viewport row {vp_c3} must match cmd3 prompt, got {:?}",
+        screen12[vp_c3 as usize]
+    );
+
+    // Scroll further so cmd1 itself sits inside `0..10`, verifying viewport row
+    // `cmd1.prompt_row + display_offset`, non-overlapping Cards, stable fold id,
+    // gutter hit-testing, and exact output selection.
+    let disp_for_c1 = {
+        let mut term = sess.pty.term.lock();
+        let extra = (-c1_prompt + 1) - term.grid().display_offset() as i32;
+        term.scroll_display(Scroll::Delta(extra));
+        term.grid().display_offset() as i32
+    };
+    let vp_c1 = c1_prompt + disp_for_c1;
+    assert!(
+        (0..10).contains(&vp_c1),
+        "cmd1 viewport row must be in 0..10, got {vp_c1}"
+    );
+    let screen_c1: Vec<String> = sess.screen_text().lines().map(str::to_string).collect();
+    assert!(
+        screen_c1[vp_c1 as usize].contains("P1$ cmd1"),
+        "viewport row {vp_c1} must match cmd1 prompt, got {:?}",
+        screen_c1[vp_c1 as usize]
+    );
+    assert!(
+        screen_c1[(c1_out + disp_for_c1) as usize].contains("OUT1-A"),
+        "viewport row {} must match cmd1 output, got {:?}",
+        c1_out + disp_for_c1,
+        screen_c1[(c1_out + disp_for_c1) as usize]
+    );
+
+    let p = sess.pty.prompts.lock().unwrap();
+    let spans = command_block_chrome_spans(&p.blocks, disp_for_c1, 10);
+    assert_eq!(spans.len(), 3);
+    assert!(spans[0].1 <= spans[1].0 && spans[1].1 <= spans[2].0);
+    assert_eq!(spans[1].1 - spans[1].0, 1);
+
+    // FoldState keyed by cmd1_id stayed attached to cmd1 across 15 scrolled lines at cap!
+    let fold_spans = command_block_fold_spans(&p.blocks, &folds, disp_for_c1, 10);
+    assert_eq!(
+        fold_spans,
+        vec![(
+            (c1_out + disp_for_c1) as usize,
+            (c1_end + disp_for_c1) as usize,
+            3
+        )]
+    );
+
+    // Gutter hit-test and output selection respect half-open bounds in scrollback.
+    assert_eq!(
+        command_block_at_grid_line(&p.blocks, c1_prompt),
+        Some(cmd1_id)
+    );
+    assert_eq!(command_block_at_grid_line(&p.blocks, c2_prompt), None);
+    assert_eq!(
+        command_block_at_grid_line(&p.blocks, c3_prompt),
+        Some(cmd3_id)
+    );
+    let (sel_start, sel_end) =
+        command_block_output_selection_points(c1_prompt, c1_out, c1_end, 80, -25, 9)
+            .expect("scrollback cmd1 output selectable");
+    assert_eq!(sel_start, Point::new(Line(c1_out), Column(0)));
+    assert_eq!(sel_end, Point::new(Line(c1_end - 1), Column(79)));
+}
+
+#[test]
+fn command_blocks_split_fold_guard_gutter_y_bounds_and_badgeless_caret_affordance() {
+    // 1) Split-pane ToggleFold guard: always false when `is_split == true`,
+    //    true in single-pane primary whenever `command_fold && mode != Off`.
+    for mode in [
+        CommandBlocksMode::Off,
+        CommandBlocksMode::Badges,
+        CommandBlocksMode::Cards,
+    ] {
+        for badges in [false, true] {
+            for fold in [false, true] {
+                for alt in [false, true] {
+                    assert!(
+                        !can_toggle_command_fold(mode, badges, fold, alt, true),
+                        "split pane must always block ToggleFold ({mode:?}, {badges}, {fold}, {alt})"
+                    );
+                    let expected_single = mode != CommandBlocksMode::Off && fold && !alt;
+                    assert_eq!(
+                        can_toggle_command_fold(mode, badges, fold, alt, false),
+                        expected_single,
+                        "single-pane ToggleFold mismatch ({mode:?}, {badges}, {fold}, {alt})"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2) Gutter click vertical + horizontal grid bounds (no clamping into row 0 / rows - 1).
+    let (pad_l, pad_t, tab_h, cell_h, rows) = (12.0, 8.0, 32.0, 20.0, 10_usize);
+    // grid_top = 40.0, grid_bottom = 240.0
+    assert_eq!(
+        gutter_click_viewport_row(5.0, 12.0, pad_l, pad_t, tab_h, cell_h, rows),
+        None,
+        "tab strip y must be rejected"
+    );
+    assert_eq!(
+        gutter_click_viewport_row(5.0, 39.9, pad_l, pad_t, tab_h, cell_h, rows),
+        None,
+        "top padding y must be rejected"
+    );
+    assert_eq!(
+        gutter_click_viewport_row(5.0, 240.0, pad_l, pad_t, tab_h, cell_h, rows),
+        None,
+        "bottom padding / status bar y must be rejected"
+    );
+    assert_eq!(
+        gutter_click_viewport_row(5.0, 265.0, pad_l, pad_t, tab_h, cell_h, rows),
+        None,
+        "below-grid status bar y must be rejected"
+    );
+    assert_eq!(
+        gutter_click_viewport_row(-1.0, 100.0, pad_l, pad_t, tab_h, cell_h, rows),
+        None,
+        "negative x must be rejected"
+    );
+    assert_eq!(
+        gutter_click_viewport_row(12.0, 100.0, pad_l, pad_t, tab_h, cell_h, rows),
+        None,
+        "grid interior x >= pad_l must be rejected"
+    );
+    assert_eq!(
+        gutter_click_viewport_row(0.0, 40.0, pad_l, pad_t, tab_h, cell_h, rows),
+        Some(0)
+    );
+    assert_eq!(
+        gutter_click_viewport_row(11.9, 59.9, pad_l, pad_t, tab_h, cell_h, rows),
+        Some(0)
+    );
+    assert_eq!(
+        gutter_click_viewport_row(6.0, 60.0, pad_l, pad_t, tab_h, cell_h, rows),
+        Some(1)
+    );
+    assert_eq!(
+        gutter_click_viewport_row(6.0, 239.9, pad_l, pad_t, tab_h, cell_h, rows),
+        Some(9)
+    );
+
+    // 3) Badgeless fold-caret affordance (`command_badges = false, command_fold = true`):
+    //    - wide pad_left -> left-gutter caret with no badge text
+    //    - narrow pad_left -> right-aligned standalone dim caret (`▾` / `▸`, no exit badge)
+    assert_eq!(
+        plan_prompt_row_render("", true, false, FoldCaretPlacement::LeftGutter { x: 4.0 }),
+        PromptRowRender {
+            gutter_caret: Some((4.0, '\u{25BE}')),
+            right_text: None,
+            use_dim_color_for_right: false,
+        }
+    );
+    assert_eq!(
+        plan_prompt_row_render("", true, true, FoldCaretPlacement::LeftGutter { x: 4.0 }),
+        PromptRowRender {
+            gutter_caret: Some((4.0, '\u{25B8}')),
+            right_text: None,
+            use_dim_color_for_right: false,
+        }
+    );
+    assert_eq!(
+        plan_prompt_row_render("", true, false, FoldCaretPlacement::InlineWithBadge),
+        PromptRowRender {
+            gutter_caret: None,
+            right_text: Some("\u{25BE}".to_string()),
+            use_dim_color_for_right: true,
+        }
+    );
+    assert_eq!(
+        plan_prompt_row_render("", true, true, FoldCaretPlacement::InlineWithBadge),
+        PromptRowRender {
+            gutter_caret: None,
+            right_text: Some("\u{25B8}".to_string()),
+            use_dim_color_for_right: true,
+        }
+    );
 }

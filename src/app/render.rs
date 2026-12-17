@@ -200,16 +200,18 @@ impl App {
                     return None;
                 }
                 p.prompts.lock().ok().map(|g| {
-                    let mut badges = if show_badges {
-                        command_blocks::build_badges(&g.blocks, &self.fold_state, disp, self.rows)
+                    let badges = if show_badges || show_folds {
+                        command_blocks::build_badges(
+                            &g.blocks,
+                            &self.fold_state,
+                            disp,
+                            self.rows,
+                            show_badges,
+                            show_folds,
+                        )
                     } else {
                         Vec::new()
                     };
-                    if !show_folds {
-                        for b in &mut badges {
-                            b.foldable = false;
-                        }
-                    }
                     let folds = if show_folds {
                         command_blocks::build_fold_ranges(
                             &g.blocks,

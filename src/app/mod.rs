@@ -35,9 +35,12 @@ use crate::renderer::{
 };
 
 pub use command_blocks::{
-    FoldCaretPlacement, FoldState, apply_command_blocks_reload,
+    FoldCaretPlacement, FoldState, PromptRowRender, apply_command_blocks_reload,
+    block_at_abs_row as command_block_at_grid_line, can_toggle_command_fold,
     chrome_enabled as command_blocks_chrome_enabled, command_block_badge_x,
-    command_block_left_rail_span, fold_caret_placement, fold_caret_placement_with_rail,
+    command_block_chrome_spans, command_block_fold_spans, command_block_left_rail_span,
+    fold_caret_placement, fold_caret_placement_with_rail, gutter_click_viewport_row,
+    output_selection_points as command_block_output_selection_points, plan_prompt_row_render,
     sync_fold_owner,
 };
 pub use helpers::build_grapheme;

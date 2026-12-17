@@ -314,9 +314,16 @@ impl App {
     /// bottom.
     pub(crate) fn clear_scrollback(&mut self) {
         if let Some(pty) = self.pty.as_ref() {
-            let mut term = pty.term.lock();
-            term.selection = None;
-            term.grid_mut().clear_history();
+            let on_alt = {
+                let mut term = pty.term.lock();
+                let on_alt = term.mode().contains(TermMode::ALT_SCREEN);
+                term.selection = None;
+                term.grid_mut().clear_history();
+                on_alt
+            };
+            if !on_alt && let Ok(mut p) = pty.prompts.lock() {
+                p.evict_before(0);
+            }
         }
     }
 

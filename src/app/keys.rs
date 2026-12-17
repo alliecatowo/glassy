@@ -604,13 +604,13 @@ impl App {
     /// Scroll the viewport to the previous (`dir < 0`) or next (`dir > 0`) OSC 133
     /// prompt-start mark recorded by the focused pane's [`PromptTracker`].
     ///
-    /// Prompt rows are stored in the same anchored coordinate space the renderer
-    /// uses for image placements: `stored_row = screen_line + display_offset` at
-    /// record time. The row currently at the TOP of the viewport therefore sits at
-    /// stored-row `display_offset`, so we query the tracker with the live
-    /// `display_offset` and scroll so the found prompt lands at the top (clamping
-    /// the resulting offset into the valid `[0, history_size]` range). A no-op when
-    /// there is no prompt in the requested direction.
+    /// Prompt rows are stored in `alacritty_terminal` grid `Line` coordinates
+    /// (`0..screen_lines` on the active screen, negative in scrollback, shifted
+    /// upward on every primary scroll). The row currently at the TOP of the
+    /// viewport therefore sits at grid line `-display_offset`, so we query the
+    /// tracker relative to `-display_offset` and scroll to `-target_row`
+    /// (clamped into `[0, history_size]`). A no-op when there is no prompt in
+    /// the requested direction.
     pub(super) fn jump_prompt(&mut self, dir: i32, event_loop: &ActiveEventLoop) {
         let Some(pty) = &self.pty else {
             return;
@@ -618,22 +618,23 @@ impl App {
         let mut term = pty.term.lock();
         let display_offset = term.grid().display_offset() as i32;
         let history = term.grid().history_size() as i32;
+        let top_row = -display_offset;
         let target = {
             let prompts = match pty.prompts.lock() {
                 Ok(p) => p,
                 Err(_) => return,
             };
             if dir < 0 {
-                prompts.prev_prompt(display_offset)
+                prompts.prev_prompt(top_row)
             } else {
-                prompts.next_prompt(display_offset)
+                prompts.next_prompt(top_row)
             }
         };
         let Some(target_row) = target else {
             return;
         };
         // Anchor the found prompt at the top of the viewport.
-        let target_offset = target_row.clamp(0, history);
+        let target_offset = target_row.saturating_neg().clamp(0, history);
         let delta = target_offset - display_offset;
         if delta != 0 {
             term.scroll_display(Scroll::Delta(delta));

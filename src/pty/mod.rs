@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,6 +34,7 @@ pub mod cmdzone;
 pub mod r#loop;
 pub mod overline;
 pub mod scan;
+pub(crate) mod scroll;
 
 // ---- Terminfo availability check ------------------------------------------------
 
@@ -787,21 +788,25 @@ const MAX_COMMAND_BLOCKS: usize = 1024;
 /// One Warp-style command block: the semantic zone for a single command, derived
 /// from the OSC 133 `A`/`B`/`C`/`D` marks the shell emits.
 ///
-/// Rows are *absolute* grid rows (including scrollback): `cursor.line.0 +
-/// display_offset` at the moment the mark arrived. The renderer translates them
-/// to viewport rows by subtracting the live `display_offset`.
+/// Rows are `alacritty_terminal` grid `Line` coordinates (`0..screen_lines` on
+/// the active viewport, negative `-(history as i32)..0` in scrollback), shifted
+/// upward by [`PromptTracker::scrolled`] whenever primary-screen output scrolls.
+/// The renderer translates them to viewport rows via `row + display_offset`.
 ///
 /// A block starts on an `A` mark (prompt start). `C` records where the command's
 /// output begins (and the wall-clock start time). `D` closes it, recording the
 /// end time (so `duration()` is known) and the exit code.
 #[derive(Clone, Debug)]
 pub struct CommandBlock {
-    /// Absolute grid row of the `A` (prompt start) mark.
+    /// Stable monotonic per-session identifier (never reused after `clear()`),
+    /// used as the fold key so folded state stays attached across scrollback.
+    pub id: u64,
+    /// Grid `Line` of the `A` (prompt start) mark.
     pub prompt_row: i32,
-    /// Absolute grid row of the `C` (command executed / output start) mark, once
-    /// seen. `None` between `A` and `C` (the user is still typing the command).
+    /// Grid `Line` where the command's output begins (`C` mark), once seen.
+    /// `None` between `A` and `C` (the user is still typing the command).
     pub output_row: Option<i32>,
-    /// Absolute grid row of the `D` (command finished) mark, once seen. While
+    /// Grid `Line` of the `D` (command finished) mark, once seen. While
     /// `None` the command is still running.
     pub end_row: Option<i32>,
     /// Exit code from `133;D;<exit>`. `None` while running, or for a `D` with no
@@ -834,9 +839,9 @@ impl CommandBlock {
     }
 }
 
-/// Tracks the terminal row of every `OSC 133 ; A` (prompt start) mark received
-/// from the shell for one PTY session. The rows are *absolute* grid rows
-/// (including scrollback): `cursor.line.0 + display_offset`. Jump-to-prompt
+/// Tracks the terminal grid `Line` of every `OSC 133 ; A` (prompt start) mark
+/// received from the shell for one PTY session (`0..screen_lines` on screen,
+/// negative in scrollback, shifted on every primary scroll). Jump-to-prompt
 /// (Shift+Up / Shift+Down in the UI) reads this list.
 ///
 /// The list is sorted ascending by row (marks arrive in stream order) and is
@@ -847,7 +852,7 @@ impl CommandBlock {
 /// JumpNextPrompt key actions via `App::jump_prompt` in `app/keys.rs`.
 #[derive(Default)]
 pub struct PromptTracker {
-    /// Absolute grid rows of `A` (prompt-start) marks, kept sorted ascending. A
+    /// Grid `Line` rows of `A` (prompt-start) marks, kept sorted ascending. A
     /// `VecDeque` so the bounded-capacity eviction pops the front in O(1) rather
     /// than memmoving the whole backing buffer.
     pub rows: std::collections::VecDeque<i32>,
@@ -856,10 +861,14 @@ pub struct PromptTracker {
     /// `end_row` / `exit_code` / timing are filled in as `C` / `D` arrive. Bounded
     /// at [`MAX_COMMAND_BLOCKS`]; the oldest is evicted past the cap.
     pub blocks: std::collections::VecDeque<CommandBlock>,
-    /// Monotonic generation bumped whenever [`Self::clear`] drops recorded
-    /// prompts/blocks (e.g. on primary-screen `CSI 2J`/`3J` or `ESC c`) so UI
-    /// fold state resets cleanly in lockstep.
+    /// Monotonic generation bumped whenever [`Self::clear`] or
+    /// [`Self::evict_before`] drops recorded prompts/blocks (e.g. on primary-
+    /// screen `CSI 2J`/`3J`, `ESC c`, or Clear Scrollback) so UI fold state
+    /// resets cleanly in lockstep.
     pub generation: u64,
+    /// Monotonic counter for [`CommandBlock::id`]; never reset by [`Self::clear`]
+    /// so block identities stay unique across the whole session lifetime.
+    next_block_id: u64,
 }
 
 impl PromptTracker {
@@ -891,7 +900,7 @@ impl PromptTracker {
     /// `None` if there is no earlier prompt.
     ///
     /// Wire-up: `app/input.rs` — bind Shift+Up to
-    /// `pty.prompts.lock().prev_prompt(display_offset)` and scroll there.
+    /// `pty.prompts.lock().prev_prompt(-display_offset)` and scroll there.
     pub fn prev_prompt(&self, current_row: i32) -> Option<i32> {
         self.rows.iter().rev().find(|&&r| r < current_row).copied()
     }
@@ -900,12 +909,18 @@ impl PromptTracker {
     /// if there is no later prompt.
     ///
     /// Wire-up: `app/input.rs` — bind Shift+Down to
-    /// `pty.prompts.lock().next_prompt(display_offset)` and scroll there.
+    /// `pty.prompts.lock().next_prompt(-display_offset)` and scroll there.
     pub fn next_prompt(&self, current_row: i32) -> Option<i32> {
         self.rows.iter().find(|&&r| r > current_row).copied()
     }
 
-    /// Record an `A` (prompt-start) mark at absolute grid row `row`: also opens a
+    /// Allocate the next monotonic per-session [`CommandBlock::id`].
+    pub fn alloc_id(&mut self) -> u64 {
+        self.next_block_id = self.next_block_id.wrapping_add(1);
+        self.next_block_id
+    }
+
+    /// Record an `A` (prompt-start) mark at grid `Line` `row`: also opens a
     /// new [`CommandBlock`] zone. Called from the PTY loop alongside [`push`].
     pub fn begin_block(&mut self, row: i32) {
         self.push(row);
@@ -921,7 +936,9 @@ impl PromptTracker {
         if self.blocks.len() >= MAX_COMMAND_BLOCKS {
             self.blocks.pop_front();
         }
+        let id = self.alloc_id();
         self.blocks.push_back(CommandBlock {
+            id,
             prompt_row: row,
             output_row: None,
             end_row: None,
@@ -929,6 +946,51 @@ impl PromptTracker {
             started_at: None,
             ended_at: None,
         });
+    }
+
+    /// Shift all recorded prompt rows and command-block coordinates upward by
+    /// `lines` primary-screen scroll steps, evicting rows and finished blocks
+    /// that scrolled past the retained scrollback `history` limit (`-history`).
+    /// Unfinished (currently running) blocks are preserved even if their prompt
+    /// scrolled off history so the closing `D` mark still completes them.
+    pub fn scrolled(&mut self, lines: usize, history: usize) {
+        if lines == 0 {
+            return;
+        }
+        let delta = lines.min(i32::MAX as usize) as i32;
+        let oldest = -(history.min(i32::MAX as usize) as i32);
+        for r in &mut self.rows {
+            *r = r.saturating_sub(delta);
+        }
+        self.rows.retain(|&r| r >= oldest);
+        for b in &mut self.blocks {
+            b.prompt_row = b.prompt_row.saturating_sub(delta);
+            if let Some(o) = &mut b.output_row {
+                *o = o.saturating_sub(delta);
+            }
+            if let Some(e) = &mut b.end_row {
+                *e = e.saturating_sub(delta);
+            }
+        }
+        self.blocks.retain(|b| {
+            !b.is_finished() || b.prompt_row >= oldest || b.end_row.is_some_and(|e| e > oldest)
+        });
+    }
+
+    /// Evict recorded prompt rows strictly before `min_row` and finished blocks
+    /// whose entire range lies before `min_row` (e.g. `min_row = 0` when the
+    /// user clears scrollback history). Bumps `generation` if any entry was
+    /// dropped.
+    pub fn evict_before(&mut self, min_row: i32) {
+        let rows_before = self.rows.len();
+        let blocks_before = self.blocks.len();
+        self.rows.retain(|&r| r >= min_row);
+        self.blocks.retain(|b| {
+            !(b.is_finished() && b.prompt_row < min_row && b.end_row.is_none_or(|e| e <= min_row))
+        });
+        if self.rows.len() != rows_before || self.blocks.len() != blocks_before {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     /// Record a `C` (command-executed / output-start) mark at `row`: marks the
@@ -1030,11 +1092,10 @@ pub struct Pty {
     /// update instead of being lost when an unrelated mid-bracket render (cursor
     /// blink, focus change, cursor trail) consumes it.
     pub sync_active: Arc<AtomicBool>,
-    /// Last scrollback `history_size()` observed while holding `term.lock()`.
-    /// Shared between `Pty::resize` (UI thread) and `run_loop` (PTY thread),
-    /// always accessed under `term.lock()`, so resize reflows never race
-    /// concurrent PTY output to shift inline-image placements spuriously.
-    last_history: Arc<AtomicUsize>,
+    /// Monotonic counter bumped inside [`Pty::resize`] under `term.lock()` so
+    /// the PTY loop's [`scroll::PrimaryScrollObserver`] resets its mirrored
+    /// scroll region in lockstep with `Term::resize`.
+    resize_gen: Arc<AtomicU64>,
     /// PID of the spawned shell process. Used to read `/proc/<shell_pid>/cwd`
     /// and the tty foreground pgid for the pane header and status bar.
     pub shell_pid: u32,
@@ -1365,7 +1426,7 @@ impl Pty {
         let prompts = Arc::new(Mutex::new(PromptTracker::new()));
         let overline = Arc::new(Mutex::new(overline::OverlineTracker::new()));
         let sync_active = Arc::new(AtomicBool::new(false));
-        let last_history = Arc::new(AtomicUsize::new(0));
+        let resize_gen = Arc::new(AtomicU64::new(0));
 
         let loop_term = term.clone();
         let loop_poller = poller.clone();
@@ -1373,7 +1434,7 @@ impl Pty {
         let loop_prompts = prompts.clone();
         let loop_overline = overline.clone();
         let loop_sync_active = sync_active.clone();
-        let loop_last_history = last_history.clone();
+        let loop_resize_gen = resize_gen.clone();
         // 256 KiB stack: the PTY read/parse loop has no deep recursion (only a
         // fixed read buffer + a handful of local variables), so the default
         // 8 MiB OS stack is wasteful. See `r#loop::PTY_THREAD_STACK`.
@@ -1391,7 +1452,7 @@ impl Pty {
                     loop_prompts,
                     loop_overline,
                     loop_sync_active,
-                    loop_last_history,
+                    loop_resize_gen,
                 );
             })?;
 
@@ -1407,7 +1468,7 @@ impl Pty {
             prompts,
             overline,
             sync_active,
-            last_history,
+            resize_gen,
             shell_pid,
             shell_comm,
             pane_info,
@@ -1453,15 +1514,19 @@ impl Pty {
     /// Inform the PTY + terminal of a new grid size.
     pub fn resize(&self, cols: usize, rows: usize, cell_width: u16, cell_height: u16) {
         let window_size = build_window_size(cols, rows, cell_width, cell_height);
-        // Resize `Term` and update `last_history` atomically under `term.lock()`
-        // BEFORE sending `LoopMsg::Resize`, so concurrent PTY output can never
-        // misinterpret reflowed scrollback growth as new lines scrolled and
-        // any immediate SIGWINCH redraw always parses into the new dimensions.
+        // Resize `Term` and (when dimensions actually changed) bump
+        // `resize_gen` atomically under `term.lock()` BEFORE sending
+        // `LoopMsg::Resize`, so `PrimaryScrollObserver` resets its mirrored
+        // scroll region in lockstep with `Term::resize` (which returns early
+        // without resetting `scroll_region` on same-dimension calls) and any
+        // immediate SIGWINCH redraw always parses into the new dimensions.
         {
             let mut term = self.term.lock();
+            let dims_changed = term.columns() != cols || term.screen_lines() != rows;
             term.resize(GridSize { cols, rows });
-            self.last_history
-                .store(term.grid().history_size(), Ordering::Relaxed);
+            if dims_changed {
+                self.resize_gen.fetch_add(1, Ordering::Release);
+            }
         }
         self.send(LoopMsg::Resize(window_size));
     }
@@ -1852,6 +1917,116 @@ mod tests {
         t.clear();
         assert!(t.rows.is_empty());
         assert_eq!(t.generation, 2);
+    }
+
+    #[test]
+    fn prompt_tracker_scrolled_shifts_evicts_and_preserves_running_and_ids() {
+        let mut t = PromptTracker::new();
+        let now = Instant::now();
+
+        // Block 1: finished, rows 2..6.
+        t.begin_block(2);
+        let id1 = t.blocks[0].id;
+        t.command_started(3, now);
+        t.command_finished(6, Some(0), now);
+
+        // Block 2: finished, rows 6..10.
+        t.begin_block(6);
+        let id2 = t.blocks[1].id;
+        t.command_started(7, now);
+        t.command_finished(10, Some(1), now);
+
+        // Block 3: still running, prompt at row 10.
+        t.begin_block(10);
+        let id3 = t.blocks[2].id;
+        t.command_started(11, now);
+        assert!(id1 > 0 && id2 > id1 && id3 > id2);
+
+        // Zero scroll is a no-op.
+        t.scrolled(0, 10);
+        assert_eq!(t.blocks[0].prompt_row, 2);
+
+        // Scroll 5 lines below cap (history = 10 -> oldest = -10): all shift by -5.
+        t.scrolled(5, 10);
+        assert_eq!(t.blocks[0].prompt_row, -3);
+        assert_eq!(t.blocks[0].output_row, Some(-2));
+        assert_eq!(t.blocks[0].end_row, Some(1));
+        assert_eq!(t.blocks[1].prompt_row, 1);
+        assert_eq!(t.blocks[2].prompt_row, 5);
+        assert_eq!(t.rows.iter().copied().collect::<Vec<_>>(), vec![-3, 1, 5]);
+
+        // Scroll 12 more lines AT cap (history stays 10 -> oldest = -10):
+        // Block 1 -> prompt=-15, end=-11 (entirely <= -10 -> evicted).
+        // Block 2 -> prompt=-11, end=-7 (end > -10 -> retained because output still in history!).
+        // Block 3 -> prompt=-7, running (retained even when scrolled further).
+        t.scrolled(12, 10);
+        assert_eq!(t.blocks.len(), 2);
+        assert_eq!(t.blocks[0].id, id2);
+        assert_eq!(t.blocks[0].prompt_row, -11);
+        assert_eq!(t.blocks[0].end_row, Some(-7));
+        assert_eq!(t.blocks[1].id, id3);
+        assert_eq!(t.blocks[1].prompt_row, -7);
+        assert_eq!(t.rows.iter().copied().collect::<Vec<_>>(), vec![-7]);
+
+        // Scroll 20 more lines AT cap (history stays 10 -> oldest = -10):
+        // Block 2 -> prompt=-31, end=-27 (evicted).
+        // Block 3 -> running, prompt=-27 (retained because unfinished!).
+        t.scrolled(20, 10);
+        assert_eq!(t.blocks.len(), 1);
+        assert_eq!(t.blocks[0].id, id3);
+        assert!(!t.blocks[0].is_finished());
+        assert!(t.rows.is_empty());
+
+        // clear() must NOT reset next_block_id so ids stay monotonic across session.
+        t.clear();
+        t.begin_block(0);
+        assert!(
+            t.blocks[0].id > id3,
+            "block ids must stay globally monotonic across clear()"
+        );
+    }
+
+    #[test]
+    fn prompt_tracker_evict_before_drops_history_only_and_bumps_generation() {
+        let mut t = PromptTracker::new();
+        let now = Instant::now();
+
+        // History-only finished block: prompt -8, end -3.
+        t.begin_block(-8);
+        t.command_started(-7, now);
+        t.command_finished(-3, Some(0), now);
+
+        // Finished block ending right at row 0 (D landed on first visible row, output ended at -1).
+        t.begin_block(-3);
+        t.command_started(-2, now);
+        t.command_finished(0, Some(0), now);
+
+        // Finished block spanning history into visible screen: prompt -1, end 3 -> must survive!
+        t.begin_block(-1);
+        let spanning_id = t.blocks[2].id;
+        t.command_started(0, now);
+        t.command_finished(3, Some(0), now);
+
+        // Running block started in history: prompt -2, no end_row -> must survive!
+        t.begin_block(-2);
+        let running_id = t.blocks[3].id;
+
+        // Visible finished block: prompt 4, end 6 -> must survive!
+        t.begin_block(4);
+        let visible_id = t.blocks[4].id;
+        t.command_started(5, now);
+        t.command_finished(6, Some(0), now);
+
+        let gen0 = t.generation;
+        t.evict_before(0);
+        assert_eq!(t.generation, gen0 + 1);
+        assert_eq!(t.rows.iter().copied().collect::<Vec<_>>(), vec![4]);
+        let ids: Vec<u64> = t.blocks.iter().map(|b| b.id).collect();
+        assert_eq!(ids, vec![spanning_id, running_id, visible_id]);
+
+        // Calling evict_before(0) again when nothing else is history-only is a no-op.
+        t.evict_before(0);
+        assert_eq!(t.generation, gen0 + 1);
     }
 
     // ---- merge_word_separators tests -----------------------------------------
