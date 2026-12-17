@@ -710,17 +710,19 @@ impl Renderer {
     }
 
     pub fn render(&mut self) -> RenderResult {
+        if self.device_lost() {
+            return Err(SurfaceError::DeviceLost);
+        }
         // wgpu 29 returns a `CurrentSurfaceTexture` enum (there is no `SurfaceError`
         // in this version). `Success`/`Suboptimal` give us a frame; the remaining
         // variants are transient acquisition failures. We self-heal `Lost`/`Outdated`
-        // by reconfiguring with the stored size and skip the frame; other states are
-        // skipped silently and retried next redraw.
+        // by unconditionally reconfiguring the surface (unlike `resize()`, which
+        // early-returns when the dimensions have not changed).
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                let (w, h) = (self.config.width, self.config.height);
-                self.resize(w, h);
+                self.reconfigure();
                 return Err(SurfaceError::Outdated);
             }
             wgpu::CurrentSurfaceTexture::Timeout => return Err(SurfaceError::Timeout),

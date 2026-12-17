@@ -361,8 +361,8 @@ impl Renderer {
     pub fn push_cursor(&mut self, col: usize, row: usize, overlay: CursorOverlay, color: [f32; 4]) {
         let cell_w = self.metrics.width;
         let cell_h = self.metrics.height;
-        let ox = (col as f32 * cell_w + self.pad + self.grid_origin_x).round();
-        let oy = (row as f32 * cell_h + self.pad + self.grid_origin_y).round();
+        let ox = (col as f32 * cell_w + self.pad_left() + self.grid_origin_x).round();
+        let oy = (row as f32 * cell_h + self.pad_top() + self.grid_origin_y).round();
         let w = cell_w.round();
         let h = cell_h.round();
         // Bar thickness for beam/underline and the outline rails.

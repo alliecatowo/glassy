@@ -158,6 +158,9 @@ pub enum SurfaceError {
     Outdated,
     /// A validation error was raised during acquisition; attend to it and retry.
     Validation,
+    /// The GPU device was lost (driver reset / hot-unplug); retrying redraws
+    /// on this device would spin without recovering.
+    DeviceLost,
 }
 
 /// Result of [`Renderer::render`].

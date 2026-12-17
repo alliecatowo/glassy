@@ -9,7 +9,7 @@ use crate::config::{Chord, KeyAction};
 
 /// Convert a winit key event + current modifiers into a [`Chord`] for keymap
 /// lookup. Returns `None` for modifier-only keypresses (the key IS a modifier).
-fn chord_from_event(logical_key: &Key, mods: ModifiersState) -> Option<Chord> {
+pub fn chord_from_event(logical_key: &Key, mods: ModifiersState) -> Option<Chord> {
     let ctrl = mods.control_key();
     let shift = mods.shift_key();
     let alt = mods.alt_key();
@@ -374,8 +374,9 @@ impl App {
         // above; the close-overlay path below is overlay-navigation-specific.
         if event.state.is_pressed() && (self.help_open || self.settings_open) {
             let key = &event.logical_key;
-            let toggle_settings =
-                self.mods.control_key() && matches!(key, Key::Character(s) if s.as_str() == ",");
+            let toggle_settings = (self.mods.control_key()
+                || (cfg!(target_os = "macos") && self.mods.super_key()))
+                && matches!(key, Key::Character(s) if s.as_str() == ",");
             // Esc inside settings closes an open dropdown first; only a
             // second Esc (or F1 / Ctrl+,) closes the whole panel.
             if self.settings_open

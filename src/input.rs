@@ -216,14 +216,11 @@ pub fn encode_key_parts(
             match named {
                 NamedKey::ArrowLeft | NamedKey::ArrowRight => {
                     let left = named == NamedKey::ArrowLeft;
-                    if super_ && !ctrl && !alt {
+                    if super_ && !ctrl && !alt && !shift {
                         return Some(vec![if left { 0x01 } else { 0x05 }]);
                     }
-                    if alt && !ctrl && !super_ {
+                    if alt && !ctrl && !super_ && !shift {
                         return Some((if left { b"\x1bb" } else { b"\x1bf" }).to_vec());
-                    }
-                    if ctrl && !alt && !super_ {
-                        return Some((if left { b"\x1b[1;5D" } else { b"\x1b[1;5C" }).to_vec());
                     }
                 }
                 NamedKey::Backspace => {
@@ -237,7 +234,58 @@ pub fn encode_key_parts(
                 NamedKey::Enter if shift && !ctrl && !alt && !super_ => {
                     return Some(b"\x1b[27;2;13~".to_vec());
                 }
+                NamedKey::Space if ctrl && !super_ => {
+                    // Ctrl+Space → NUL (0x00), or ESC NUL when Alt is also held.
+                    let mut out = Vec::with_capacity(2);
+                    if alt {
+                        out.push(0x1b);
+                    }
+                    out.push(0x00);
+                    return Some(out);
+                }
                 _ => {}
+            }
+
+            // Standard xterm modified cursor, editing, and function keys
+            // (matches `terminfo/glassy.terminfo` kLFT/kRIT/kri/kind/kHOM/kEND/kDC/…).
+            if (shift || alt || ctrl) && !super_ {
+                let xm = xterm_mod_param(shift, alt, ctrl, false);
+                let modified_seq = match named {
+                    NamedKey::ArrowUp => Some(format!("\x1b[1;{xm}A")),
+                    NamedKey::ArrowDown => Some(format!("\x1b[1;{xm}B")),
+                    NamedKey::ArrowRight => Some(format!("\x1b[1;{xm}C")),
+                    NamedKey::ArrowLeft => Some(format!("\x1b[1;{xm}D")),
+                    NamedKey::Home => Some(format!("\x1b[1;{xm}H")),
+                    NamedKey::End => Some(format!("\x1b[1;{xm}F")),
+                    NamedKey::F1 => Some(format!("\x1b[1;{xm}P")),
+                    NamedKey::F2 => Some(format!("\x1b[1;{xm}Q")),
+                    NamedKey::F3 => Some(format!("\x1b[1;{xm}R")),
+                    NamedKey::F4 => Some(format!("\x1b[1;{xm}S")),
+                    NamedKey::Insert => Some(format!("\x1b[2;{xm}~")),
+                    NamedKey::Delete => Some(format!("\x1b[3;{xm}~")),
+                    NamedKey::PageUp => Some(format!("\x1b[5;{xm}~")),
+                    NamedKey::PageDown => Some(format!("\x1b[6;{xm}~")),
+                    NamedKey::F5 => Some(format!("\x1b[15;{xm}~")),
+                    NamedKey::F6 => Some(format!("\x1b[17;{xm}~")),
+                    NamedKey::F7 => Some(format!("\x1b[18;{xm}~")),
+                    NamedKey::F8 => Some(format!("\x1b[19;{xm}~")),
+                    NamedKey::F9 => Some(format!("\x1b[20;{xm}~")),
+                    NamedKey::F10 => Some(format!("\x1b[21;{xm}~")),
+                    NamedKey::F11 => Some(format!("\x1b[23;{xm}~")),
+                    NamedKey::F12 => Some(format!("\x1b[24;{xm}~")),
+                    NamedKey::F13 => Some(format!("\x1b[25;{xm}~")),
+                    NamedKey::F14 => Some(format!("\x1b[26;{xm}~")),
+                    NamedKey::F15 => Some(format!("\x1b[28;{xm}~")),
+                    NamedKey::F16 => Some(format!("\x1b[29;{xm}~")),
+                    NamedKey::F17 => Some(format!("\x1b[31;{xm}~")),
+                    NamedKey::F18 => Some(format!("\x1b[32;{xm}~")),
+                    NamedKey::F19 => Some(format!("\x1b[33;{xm}~")),
+                    NamedKey::F20 => Some(format!("\x1b[34;{xm}~")),
+                    _ => None,
+                };
+                if let Some(seq) = modified_seq {
+                    return Some(seq.into_bytes());
+                }
             }
         }
 
@@ -297,43 +345,68 @@ pub fn encode_key_parts(
         return Some(out);
     }
 
-    // b) Printable input. winit gives the locale-correct text directly.
+    // b) Printable input. winit gives locale-correct text on Press, and sets
+    // `text = None` on Release while still providing `Key::Character(s)` in
+    // `logical_key` — fall back to `logical_key` so Kitty REPORT_EVENT_TYPES
+    // release events (and modifier chords where platform text is absent) work.
+    let text = text
+        .filter(|s| !s.is_empty())
+        .or_else(|| match logical_key {
+            Key::Character(s) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        });
     if let Some(text) = text {
-        if text.is_empty() {
-            return None;
-        }
-
         // Release events with REPORT_EVENT_TYPES: emit kitty CSI-u for the key's
-        // Unicode codepoint so the application sees the release.
+        // base Unicode codepoint so the application sees the release.
         if !pressed && kitty.report_event_types {
             let c = text.chars().next()?;
-            return Some(kitty_csi_u(c as u32, Some(text)));
+            let base = if shift && c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c
+            };
+            return Some(kitty_csi_u(base as u32, None));
         }
 
-        // REPORT_ALL_KEYS_AS_ESC: unmodified printable keys also go as CSI-u.
-        if kitty.active() && kitty.report_all_keys_as_esc && !ctrl {
-            let c = text.chars().next()?;
+        // Under kitty DISAMBIGUATE_ESC_CODES (or higher), Ctrl/Alt/Super +
+        // printable key goes as CSI-u so applications can distinguish every
+        // modified shortcut (Ctrl+I vs Tab, Alt+a, Super+k, etc.).
+        if kitty.active()
+            && (ctrl || alt || super_)
+            && let Some(c) = text.chars().next()
+        {
+            let base = if shift && c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c
+            };
             let assoc = if kitty.report_associated_text {
                 Some(text)
             } else {
                 None
             };
-            return Some(kitty_csi_u(c as u32, assoc));
+            return Some(kitty_csi_u(base as u32, assoc));
         }
 
-        // Ctrl-<key> -> control byte.
-        if ctrl && let Some(c) = text.chars().next() {
-            // Under kitty DISAMBIGUATE_ESC_CODES (or higher), Ctrl+letter goes as
-            // CSI-u so the application can distinguish Ctrl-I from Tab etc.
-            if kitty.active() {
-                let assoc = if kitty.report_associated_text {
-                    Some(text)
-                } else {
-                    None
-                };
-                return Some(kitty_csi_u(c as u32, assoc));
-            }
+        // REPORT_ALL_KEYS_AS_ESC: unmodified / Shift-only printable keys also
+        // go as CSI-u.
+        if kitty.active() && kitty.report_all_keys_as_esc {
+            let c = text.chars().next()?;
+            let base = if shift && c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c
+            };
+            let assoc = if kitty.report_associated_text {
+                Some(text)
+            } else {
+                None
+            };
+            return Some(kitty_csi_u(base as u32, assoc));
+        }
 
+        // Ctrl-<key> -> control byte (non-kitty path).
+        if ctrl && let Some(c) = text.chars().next() {
             if let Some(byte) = control_byte(c) {
                 // modifyOtherKeys level 2: ALL modified printable keys get CSI 27.
                 // level 1: only those not covered by traditional encoding.
@@ -562,7 +635,9 @@ fn control_byte(c: char) -> Option<u8> {
     let upper = c.to_ascii_uppercase();
     match upper {
         '@'..='_' => Some((upper as u8) & 0x1f),
-        ' ' => Some(0x00),
+        ' ' | '2' => Some(0x00),
+        '6' => Some(0x1e),
+        '/' | '-' => Some(0x1f),
         '?' => Some(0x7f),
         _ => None,
     }

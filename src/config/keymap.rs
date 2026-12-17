@@ -173,7 +173,22 @@ pub fn parse_chord(s: &str) -> Result<Chord> {
     if key_part.is_empty() {
         bail!("chord has no key: '{s}'");
     }
-    let key = key_part.to_string();
+    // Canonicalize short named-key aliases to the exact strings emitted by
+    // `app::keys::chord_from_event` (e.g. "left" -> "arrowleft") so config and
+    // default bindings actually match runtime winit `NamedKey` events.
+    let key = match key_part {
+        "up" => "arrowup",
+        "down" => "arrowdown",
+        "left" => "arrowleft",
+        "right" => "arrowright",
+        "esc" => "escape",
+        "return" => "enter",
+        "del" => "delete",
+        "pgup" | "page_up" => "pageup",
+        "pgdn" | "pgdown" | "page_down" => "pagedown",
+        other => other,
+    }
+    .to_string();
     Ok(Chord {
         ctrl,
         shift,

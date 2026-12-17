@@ -726,10 +726,14 @@ impl App {
         self.force_full_redraw = false;
         self.tab_bar_key = Some(new_tab_key);
         if let Err(err) = renderer.render_multi() {
-            log::debug!("split frame dropped: {err:?}");
-            self.force_full_redraw = true;
-            if let Some(w) = &self.window {
-                w.request_redraw();
+            if err == SurfaceError::DeviceLost {
+                log::error!("GPU device lost; skipping further split redraw retries");
+            } else {
+                log::debug!("split frame dropped: {err:?}");
+                self.force_full_redraw = true;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
             }
         }
 
@@ -1140,7 +1144,9 @@ impl App {
             alacritty_terminal::term::TermDamage::Full => true,
             alacritty_terminal::term::TermDamage::Partial(mut it) => it.next().is_some(),
         };
-        term.reset_damage();
+        if !pty.sync_active.load(std::sync::atomic::Ordering::Acquire) {
+            term.reset_damage();
+        }
         damaged
     }
 

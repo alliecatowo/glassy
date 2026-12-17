@@ -342,43 +342,68 @@ impl App {
         }
     }
 
-    /// macOS reserves a top band even when the tab bar is hidden: with the OS
-    /// title bar removed (fullsize content view), the traffic-light buttons float
-    /// over the top-left, so content must start below them. ≈28 logical pt covers
-    /// the button zone. 0 on other platforms (normal title bar above the content).
-    pub(crate) fn chrome_top_inset(&self) -> f32 {
+    /// Pure helper for the macOS top chrome inset (clearing floating traffic-light
+    /// buttons in borderless fullsize-content-view mode). Returns `0.0` when
+    /// native OS decorations are enabled (`decorations = true`, where macOS places
+    /// the title bar outside the content view) or on non-macOS platforms.
+    pub fn chrome_top_inset_for(decorations: bool, scale: f32) -> f32 {
         #[cfg(target_os = "macos")]
         {
-            let scale = self
-                .window
-                .as_ref()
-                .map(|w| w.scale_factor() as f32)
-                .unwrap_or(1.0);
-            (28.0 * scale).round()
+            if decorations {
+                0.0
+            } else {
+                (28.0 * scale).round()
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = (decorations, scale);
             0.0
         }
     }
 
-    /// Left inset for the top chrome band's left-aligned content (brand mark, tab
-    /// chips) on macOS, clearing the floating traffic-light buttons (≈78 logical pt
-    /// wide). 0 elsewhere. Right-aligned content (the icon cluster) needs no inset.
-    pub(crate) fn chrome_left_inset(&self) -> f32 {
+    /// Pure helper for the macOS left chrome inset (clearing floating traffic-light
+    /// buttons ≈78 logical pt wide in borderless mode). Returns `0.0` when
+    /// `decorations = true` or on non-macOS platforms.
+    pub fn chrome_left_inset_for(decorations: bool, scale: f32) -> f32 {
         #[cfg(target_os = "macos")]
         {
-            let scale = self
-                .window
-                .as_ref()
-                .map(|w| w.scale_factor() as f32)
-                .unwrap_or(1.0);
-            (78.0 * scale).round()
+            if decorations {
+                0.0
+            } else {
+                (78.0 * scale).round()
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = (decorations, scale);
             0.0
         }
+    }
+
+    /// macOS reserves a top band even when the tab bar is hidden: with the OS
+    /// title bar removed (fullsize content view), the traffic-light buttons float
+    /// over the top-left, so content must start below them. ≈28 logical pt covers
+    /// the button zone. 0 when `decorations = true` or on other platforms.
+    pub(crate) fn chrome_top_inset(&self) -> f32 {
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0);
+        Self::chrome_top_inset_for(self.config.decorations, scale)
+    }
+
+    /// Left inset for the top chrome band's left-aligned content (brand mark, tab
+    /// chips) on macOS, clearing the floating traffic-light buttons (≈78 logical pt
+    /// wide). 0 when `decorations = true` or elsewhere.
+    pub(crate) fn chrome_left_inset(&self) -> f32 {
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0);
+        Self::chrome_left_inset_for(self.config.decorations, scale)
     }
 
     /// The current pixel height the top chrome band occupies. The tab strip's full

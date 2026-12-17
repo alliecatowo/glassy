@@ -123,10 +123,10 @@ impl App {
             let row = (row.max(0.0) as usize).min(self.rows.saturating_sub(1));
             return (col, row);
         }
-        let col = ((x - pad) / m.width as f64).floor();
+        let col = ((x - renderer.pad_left() as f64) / m.width as f64).floor();
         // The terminal grid starts below the GUI tab bar: subtract its pixel inset
         // (0 when the strip is hidden, so the top band maps to the first grid row).
-        let grid_top = pad + self.effective_tab_bar_h() as f64;
+        let grid_top = renderer.pad_top() as f64 + self.effective_tab_bar_h() as f64;
         let term_row = ((y - grid_top) / m.height as f64).floor() as i64;
         let col = (col.max(0.0) as usize).min(self.cols.saturating_sub(1));
         let row = (term_row.max(0) as usize).min(self.rows.saturating_sub(1));
@@ -197,16 +197,16 @@ impl App {
     /// tile origin + pad; single-pane subtracts the pad and the tab-bar inset.
     /// Clamped to [0, grid extent] so a report never lands outside the grid.
     fn mouse_content_px(&self) -> (u32, u32) {
-        let pad = self
+        let (pad, pad_l, pad_t) = self
             .renderer
             .as_ref()
-            .map(|r| r.pad() as f64)
-            .unwrap_or(0.0);
+            .map(|r| (r.pad() as f64, r.pad_left() as f64, r.pad_top() as f64))
+            .unwrap_or((0.0, 0.0, 0.0));
         let (mx, my) = self.mouse_px;
         let (ox, oy) = if let Some(rect) = self.focused_pane_rect() {
             (rect.x as f64 + pad, rect.y as f64 + pad)
         } else {
-            (pad, pad + self.effective_tab_bar_h() as f64)
+            (pad_l, pad_t + self.effective_tab_bar_h() as f64)
         };
         let px = (mx - ox).max(0.0);
         let py = (my - oy).max(0.0);
@@ -240,7 +240,7 @@ impl App {
         let ox = self
             .focused_pane_rect()
             .map(|r| r.x as f64 + pad)
-            .unwrap_or(pad);
+            .unwrap_or_else(|| renderer.pad_left() as f64);
         let rel = (x - ox) / m.width as f64;
         let frac = rel - rel.floor();
         if frac < 0.5 { Side::Left } else { Side::Right }
@@ -665,7 +665,7 @@ impl App {
 /// preserves alignment (wraps/trims are already resolved upstream by
 /// `selection_to_string`). This is the optional `copy_html` flavor; the plain
 /// text is always set as the fallback so non-HTML targets are unaffected.
-pub(crate) fn selection_to_html(text: &str) -> String {
+pub fn selection_to_html(text: &str) -> String {
     let mut body = String::with_capacity(text.len() + 16);
     for ch in text.chars() {
         match ch {

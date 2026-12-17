@@ -269,6 +269,14 @@ pub fn profile_names() -> Vec<String> {
     parse::profile_names_from_text(&text)
 }
 
+/// Parse a config text snippet directly into finalized [`Settings`] without
+/// touching any on-disk user config file.
+pub fn parse_settings_str(text: &str) -> Result<Settings> {
+    let mut raw = parse::RawConfig::default();
+    parse::parse_config_file(text, &mut raw)?;
+    raw.into_settings()
+}
+
 /// Benchmark-only shim over [`parse::parse_config_file`] (`pub(super)`, so not
 /// itself reachable from `benches/hot_paths.rs`, a separate crate). Keeps
 /// `parse::RawConfig` — a large, `pub(super)` accumulator struct with fields the
@@ -1687,7 +1695,8 @@ ctrl+a g g = scroll_top\n\
         config.window_effect = crate::renderer::WindowEffect::Vignette;
         config.copy_on_select = true;
         config.minimap = true;
-        config.command_badges = false;
+        config.command_badges = true;
+        config.command_fold = true;
         config.cursor_trail = true;
         config.title_show_cwd = false;
         config.title_show_count = true;
