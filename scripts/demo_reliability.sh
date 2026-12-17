@@ -50,21 +50,50 @@ cargo test -j1 --test installer_e2e
 echo "    ok: actual scripts/install.sh verified (clean install, checksum refusal, custom paths, repeat upgrade)"
 
 echo "==> [4/6] Homebrew formula & cask template rendering + ruby syntax check"
+render_homebrew_template() {
+    local tmpl_path="$1" out_path="$2"
+    # Match .github/workflows/release.yml: substitute GLASSY_VERSION_PLAIN before
+    # its prefix GLASSY_VERSION, and cover every GLASSY_SHA256* token.
+    sed \
+        -e "s|GLASSY_VERSION_PLAIN|${VERSION}|g" \
+        -e "s|GLASSY_VERSION|v${VERSION}|g" \
+        -e "s|GLASSY_SHA256_DMG_AARCH64|$(printf '%064x' 1)|g" \
+        -e "s|GLASSY_SHA256_DMG_X86_64|$(printf '%064x' 2)|g" \
+        -e "s|GLASSY_SHA256_LINUX_X86_64|$(printf '%064x' 3)|g" \
+        -e "s|GLASSY_SHA256_AARCH64|$(printf '%064x' 4)|g" \
+        -e "s|GLASSY_SHA256_X86_64|$(printf '%064x' 5)|g" \
+        -e "s|GLASSY_SHA256|$(printf '%064x' 6)|g" \
+        "$tmpl_path" > "$out_path"
+}
+
+assert_no_unresolved_tokens() {
+    local file="$1"
+    # Explicit failure branch: Bash `set -e` exempts `! grep ...` so a negated
+    # grep would silently ignore leftover GLASSY_* placeholders.
+    if grep -q 'GLASSY_' "$file"; then
+        echo "error: unresolved GLASSY_ placeholder token(s) in $file" >&2
+        grep -n 'GLASSY_' "$file" >&2 || true
+        return 1
+    fi
+}
+
 for tmpl in formula cask; do
     out="$SANDBOX/${tmpl}.rb"
-    sed \
-        -e "s|GLASSY_VERSION|${VERSION}|g" \
-        -e "s|GLASSY_SHA_ARM64_MACOS|$(printf '%064x' 1)|g" \
-        -e "s|GLASSY_SHA_X86_64_MACOS|$(printf '%064x' 2)|g" \
-        -e "s|GLASSY_SHA_ARM64_DMG|$(printf '%064x' 3)|g" \
-        -e "s|GLASSY_SHA_X86_64_DMG|$(printf '%064x' 4)|g" \
-        -e "s|GLASSY_SHA_X86_64_LINUX|$(printf '%064x' 5)|g" \
-        -e "s|GLASSY_SHA_AARCH64_LINUX|$(printf '%064x' 6)|g" \
-        "packaging/homebrew/tap/${tmpl}.rb.tmpl" > "$out"
-    ! grep -q 'GLASSY_' "$out"
+    render_homebrew_template "packaging/homebrew/tap/${tmpl}.rb.tmpl" "$out"
+    assert_no_unresolved_tokens "$out"
     ruby -c "$out" >/dev/null
 done
-echo "    ok: formula.rb and cask.rb render cleanly with valid Ruby syntax"
+
+# Negative fixture: prove the guard rejects a deliberately unresolved placeholder.
+bad_tmpl="$SANDBOX/unresolved.rb.tmpl"
+bad_out="$SANDBOX/unresolved.rb"
+printf 'sha256 "GLASSY_UNRESOLVED_FIXTURE"\n' > "$bad_tmpl"
+render_homebrew_template "$bad_tmpl" "$bad_out"
+if assert_no_unresolved_tokens "$bad_out" 2>/dev/null; then
+    echo "error: assert_no_unresolved_tokens failed to reject unresolved fixture" >&2
+    exit 1
+fi
+echo "    ok: formula.rb and cask.rb render cleanly with valid Ruby syntax (unresolved fixture rejected)"
 
 echo "==> [5/6] Release binary build (--locked -j2) + headless CLI + staged Makefile install"
 cargo build --release --locked -j2
