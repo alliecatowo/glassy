@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Reproducible macOS reliability & unsigned release-path verification demo.
+# Reproducible headless reliability & unsigned release-path verification demo.
 #
 # Runs completely headlessly in an isolated temporary HOME/XDG sandbox:
 #   - No GUI windows launched
 #   - No code signing
 #   - Never accesses real shell history, keyboard, clipboard, profiles, or $HOME
-#   - Bounded to at most 2 cargo build jobs (-j2)
+#   - Bounded cargo build jobs (default: -j1; override via GLASSY_BUILD_JOBS or CARGO_JOBS)
 
 set -euo pipefail
 
@@ -14,12 +14,14 @@ cd "$REPO_ROOT"
 
 VERSION="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
 [ -n "$VERSION" ] || { echo "error: could not parse version from Cargo.toml" >&2; exit 1; }
+JOBS="${GLASSY_BUILD_JOBS:-${CARGO_JOBS:-1}}"
 
 SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/glassy-demo.XXXXXX")"
 trap 'rm -rf "$SANDBOX"' EXIT
 
 ISO_HOME="$SANDBOX/home"
-mkdir -p "$ISO_HOME" "$SANDBOX/cfg" "$SANDBOX/data" "$SANDBOX/state" "$SANDBOX/cache"
+mkdir -p "$ISO_HOME" "$SANDBOX/cfg" "$SANDBOX/data" "$SANDBOX/state" "$SANDBOX/cache" "$SANDBOX/run"
+chmod 700 "$SANDBOX/run"
 
 # Preserve Cargo/Rustup toolchains while isolating all user-facing paths.
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
@@ -30,10 +32,11 @@ export XDG_CONFIG_HOME="$SANDBOX/cfg"
 export XDG_DATA_HOME="$SANDBOX/data"
 export XDG_STATE_HOME="$SANDBOX/state"
 export XDG_CACHE_HOME="$SANDBOX/cache"
+export XDG_RUNTIME_DIR="$SANDBOX/run"
 export HISTFILE=/dev/null
 
-echo "==> [1/6] Production-path synthetic PTY reliability harness (-j2)"
-cargo test -j2 --test pty_reliability
+echo "==> [1/6] Production-path synthetic PTY reliability harness (--locked -j${JOBS})"
+cargo test --locked -j"$JOBS" --test pty_reliability
 
 echo "==> [2/6] Terminfo compile & lookup verification (isolated dir)"
 TI_DIR="$SANDBOX/terminfo"
@@ -44,9 +47,13 @@ echo "    ok: glassy-256color compiled into $TI_DIR"
 
 echo "==> [3/6] Shell scripts & actual install.sh end-to-end tests (isolated temp HOME)"
 bash -n scripts/install.sh
-zsh -n shell-integration/glassy.zsh
+if command -v zsh >/dev/null 2>&1; then
+    zsh -n shell-integration/glassy.zsh
+else
+    echo "    note: zsh not installed; skipped glassy.zsh syntax check"
+fi
 bash -n shell-integration/glassy.bash
-cargo test -j1 --test installer_e2e
+cargo test --locked -j1 --test installer_e2e
 echo "    ok: actual scripts/install.sh verified (clean install, checksum refusal, custom paths, repeat upgrade)"
 
 echo "==> [4/6] Homebrew formula & cask template rendering + ruby syntax check"
@@ -95,8 +102,8 @@ if assert_no_unresolved_tokens "$bad_out" 2>/dev/null; then
 fi
 echo "    ok: formula.rb and cask.rb render cleanly with valid Ruby syntax (unresolved fixture rejected)"
 
-echo "==> [5/6] Release binary build (--locked -j2) + headless CLI + staged Makefile install"
-cargo build --release --locked -j2
+echo "==> [5/6] Release binary build (--locked -j${JOBS}) + headless CLI + staged Makefile install"
+cargo build --release --locked -j"$JOBS"
 ./target/release/glassy --version
 ./target/release/glassy --help >/dev/null
 
@@ -110,13 +117,14 @@ test ! -e "$STAGE/usr/local/bin/glassy"
 echo "    ok: staged install + uninstall clean"
 
 echo "==> [6/6] Unsigned Glassy.app bundle assembly & Info.plist lint (no signing, no GUI)"
-APP="$SANDBOX/Glassy.app"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/glassy "$APP/Contents/MacOS/glassy"
-chmod 755 "$APP/Contents/MacOS/glassy"
-cp assets/icons/glassy-pink.icns "$APP/Contents/Resources/glassy.icns"
-printf 'APPL????' > "$APP/Contents/PkgInfo"
-cat > "$APP/Contents/Info.plist" <<PLIST
+if [ "$(uname -s)" = "Darwin" ]; then
+    APP="$SANDBOX/Glassy.app"
+    mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+    cp target/release/glassy "$APP/Contents/MacOS/glassy"
+    chmod 755 "$APP/Contents/MacOS/glassy"
+    cp assets/icons/glassy-pink.icns "$APP/Contents/Resources/glassy.icns"
+    printf 'APPL????' > "$APP/Contents/PkgInfo"
+    cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -151,6 +159,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-plutil -lint "$APP/Contents/Info.plist" >/dev/null
-"$APP/Contents/MacOS/glassy" --version
-echo "==> All headless macOS reliability and unsigned release-path checks passed."
+    plutil -lint "$APP/Contents/Info.plist" >/dev/null
+    "$APP/Contents/MacOS/glassy" --version
+else
+    echo "    note: non-macOS host ($(uname -s)); skipped macOS Glassy.app bundle assembly and plutil lint"
+fi
+echo "==> All headless reliability and unsigned release-path checks passed."
