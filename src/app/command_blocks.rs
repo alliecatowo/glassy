@@ -26,9 +26,10 @@
 //! height. glassy's single-pane render loop iterates alacritty's
 //! `display_iter` 1:1 with screen rows, so a zero-height collapse would require
 //! re-flowing the whole viewport. Instead this implements a *visual* fold: the
-//! folded output rows are dimmed and overlaid with a "… N lines hidden" summary
-//! bar, so the block reads as collapsed without disturbing the grid geometry.
-//! Full row-elision is tracked as a follow-up.
+//! folded output rows are visually concealed behind an opaque
+//! `"▸ N lines hidden"` summary bar and an opaque recessed body veil, so
+//! hidden output cannot bleed through while preserving 1:1 grid geometry.
+//! Full row-elision remains a separate follow-up.
 
 use super::*;
 use crate::pty::CommandBlock;
@@ -230,7 +231,7 @@ pub(crate) fn build_badges(
     out
 }
 
-/// A folded output range to dim + summarize, in viewport rows.
+/// A folded output range to conceal + summarize, in viewport rows.
 pub(crate) struct FoldRange {
     /// First viewport row of the folded output (inclusive).
     pub start_vp: usize,
@@ -579,10 +580,11 @@ impl App {
     }
 
     /// Paint command-block overlays: the opt-in card chrome band behind each
-    /// finished block, the opaque summary bar + recessed scrim for each folded
-    /// output range, and the right-aligned exit-status/duration badge chip (or
-    /// fold caret) on each visible finished prompt row. Associated fn (no
-    /// `&self`) so it composes with the caller's live `&mut Renderer` borrow.
+    /// finished block, the opaque summary bar + recessed body veil visually
+    /// concealing each folded output range (preserving 1:1 grid geometry), and
+    /// the right-aligned exit-status/duration badge chip (or fold caret) on each
+    /// visible finished prompt row. Associated fn (no `&self`) so it composes
+    /// with the caller's live `&mut Renderer` borrow.
     pub(crate) fn paint_command_blocks(
         renderer: &mut Renderer,
         cols: usize,
@@ -644,8 +646,9 @@ impl App {
         }
 
         // 1) Folded output ranges: opaque summary bar over the first hidden row
-        //    (masking underlying row-0 glyphs completely) plus a calm background
-        //    scrim and bottom hairline over any remaining hidden rows.
+        //    plus an opaque recessed body veil over any remaining hidden rows
+        //    (100% concealment with zero glyph bleed-through), framed by a
+        //    summary separator and a crisp bottom hairline.
         for fr in folds {
             if fr.start_vp >= rows {
                 continue;
@@ -666,7 +669,7 @@ impl App {
                     y0 + summary_h,
                     grid_w,
                     h - summary_h,
-                    palette.fold_body_scrim,
+                    palette.fold_body_bg,
                 );
                 renderer.push_overlay_px(
                     pad_l,
@@ -676,6 +679,13 @@ impl App {
                     palette.fold_summary_hairline,
                 );
             }
+            renderer.push_overlay_px(
+                pad_l,
+                (y0 + h - 1.0).round(),
+                grid_w,
+                1.0,
+                palette.card_hairline,
+            );
             let (inset, summary) = fold_summary(fr.hidden_lines, cols);
             let tx = (pad_l + inset as f32 * cw).round();
             renderer.push_overlay_glyph_px_str(tx, y0.round(), &summary, palette.fold_summary_fg);
@@ -714,7 +724,7 @@ impl App {
                 let col = if plan.use_dim_color_for_right {
                     caret_col
                 } else {
-                    b.color
+                    ensure_badge_contrast(b.color, palette.badge_chip_bg)
                 };
                 renderer.push_overlay_glyph_px_str(bx.round(), y.round(), &right_text, col);
             }
@@ -727,7 +737,7 @@ impl App {
 // ---------------------------------------------------------------------------
 
 /// Theme-derived visual tokens for command-block Cards, collapsed fold bars,
-/// fold body scrims, fold carets, and right-aligned badge/caret chips.
+/// opaque folded body veils, fold carets, and right-aligned badge/caret chips.
 ///
 /// Every token is derived purely from the active theme's `(bg, fg)` pair so
 /// expanded Cards, collapsed summary bars, and badgeless fold carets maintain
@@ -739,7 +749,8 @@ pub struct CardsVisualPalette {
     /// Composited over `bg`, this shifts the card surface calmly toward `fg`
     /// while leaving default `fg` glyphs unshifted (`0%` contrast loss).
     pub card_fill: [f32; 4],
-    /// 1px top hairline divider separating adjacent finished Cards.
+    /// 1px top hairline divider separating adjacent finished Cards (and framing
+    /// the lower edge of a collapsed fold region).
     pub card_hairline: [f32; 4],
     /// Alpha applied to the left exit-status accent rail (`success`/`danger`).
     pub rail_alpha: f32,
@@ -747,14 +758,16 @@ pub struct CardsVisualPalette {
     /// folded command block, completely masking underlying row-0 glyphs so
     /// there is zero overprint behind the fold summary label.
     pub fold_summary_bg: [f32; 4],
-    /// 1px bottom hairline separating the fold summary bar from the dimmed
-    /// hidden body below when more than one hidden row is visible.
+    /// 1px bottom hairline separating the fold summary bar from the recessed
+    /// folded body below when more than one hidden row is visible.
     pub fold_summary_hairline: [f32; 4],
     /// Foreground color for the `▸ N lines hidden` label on `fold_summary_bg`.
     pub fold_summary_fg: [f32; 4],
-    /// Background-toned scrim composited over remaining hidden rows
-    /// (`start_vp + 1 .. end_vp`) so collapsed output calmly recedes.
-    pub fold_body_scrim: [f32; 4],
+    /// Fully opaque (`alpha = 1.0`) recessed body veil painted over remaining
+    /// hidden rows (`start_vp + 1 .. end_vp`), visually concealing all folded
+    /// output with zero glyph bleed-through while reading as a recessed
+    /// placeholder between `bg` and `card_fill`.
+    pub fold_body_bg: [f32; 4],
     /// Foreground color for expanded fold carets (`▾`).
     pub caret_fg: [f32; 4],
     /// Foreground color for folded carets (`▸`).
@@ -769,10 +782,17 @@ pub struct CardsVisualPalette {
 pub fn cards_visual_palette(bg: [f32; 4], fg: [f32; 4]) -> CardsVisualPalette {
     let is_light = color::luma(bg) > 0.5;
     let summary_t = if is_light { 0.085 } else { 0.115 };
+    let body_t = if is_light { 0.030 } else { 0.035 };
     let fold_summary_bg = [
         (bg[0] + (fg[0] - bg[0]) * summary_t).clamp(0.0, 1.0),
         (bg[1] + (fg[1] - bg[1]) * summary_t).clamp(0.0, 1.0),
         (bg[2] + (fg[2] - bg[2]) * summary_t).clamp(0.0, 1.0),
+        1.0,
+    ];
+    let fold_body_bg = [
+        (bg[0] + (fg[0] - bg[0]) * body_t).clamp(0.0, 1.0),
+        (bg[1] + (fg[1] - bg[1]) * body_t).clamp(0.0, 1.0),
+        (bg[2] + (fg[2] - bg[2]) * body_t).clamp(0.0, 1.0),
         1.0,
     ];
     CardsVisualPalette {
@@ -782,7 +802,7 @@ pub fn cards_visual_palette(bg: [f32; 4], fg: [f32; 4]) -> CardsVisualPalette {
         fold_summary_bg,
         fold_summary_hairline: [fg[0], fg[1], fg[2], if is_light { 0.14 } else { 0.16 }],
         fold_summary_fg: [fg[0], fg[1], fg[2], if is_light { 1.0 } else { 0.92 }],
-        fold_body_scrim: [bg[0], bg[1], bg[2], 0.80],
+        fold_body_bg,
         caret_fg: [fg[0], fg[1], fg[2], if is_light { 0.88 } else { 0.85 }],
         caret_folded_fg: [fg[0], fg[1], fg[2], 1.0],
         badge_chip_bg: [
@@ -792,6 +812,89 @@ pub fn cards_visual_palette(bg: [f32; 4], fg: [f32; 4]) -> CardsVisualPalette {
             0.94,
         ],
     }
+}
+
+fn srgb_channel_to_linear(channel: f32) -> f64 {
+    let c = f64::from(channel.clamp(0.0, 1.0));
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG 2.1 relative luminance for an sRGB RGBA color (ignoring alpha).
+fn srgb_relative_luminance(rgba: [f32; 4]) -> f64 {
+    0.2126 * srgb_channel_to_linear(rgba[0])
+        + 0.7152 * srgb_channel_to_linear(rgba[1])
+        + 0.0722 * srgb_channel_to_linear(rgba[2])
+}
+
+/// WCAG 2.1 contrast ratio in `[1.0, 21.0]` between two sRGB colors.
+fn wcag_contrast_ratio(a: [f32; 4], b: [f32; 4]) -> f64 {
+    let la = srgb_relative_luminance(a);
+    let lb = srgb_relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Guarantee WCAG AA text contrast (`>= 4.55:1`, leaving safe rounding headroom
+/// above `4.50:1` after 8-bit sRGB quantization) for an exit-status badge
+/// accent rendered over `chip_bg`, without mutating global theme palettes.
+///
+/// Colors that already meet `>= 4.55:1` are returned bit-for-bit unchanged.
+/// Colors below the threshold are nudged along the hue-preserving ray toward
+/// black (on light chips) or white (on dark chips) via binary search for the
+/// minimal adjustment that achieves `>= 4.55:1`. Non-finite inputs degrade
+/// safely to finite fallbacks (high-contrast black/white when `chip_bg` RGB
+/// are finite and `accent` is non-finite, or clamped sanitized `accent` when
+/// `chip_bg` RGB are non-finite).
+pub fn ensure_badge_contrast(accent: [f32; 4], chip_bg: [f32; 4]) -> [f32; 4] {
+    const MIN_CR: f64 = 4.55;
+    if !chip_bg[..3].iter().all(|c| c.is_finite()) {
+        fn sanitize(c: f32) -> f32 {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        }
+        return accent.map(sanitize);
+    }
+    if !accent.iter().all(|c| c.is_finite()) {
+        return if srgb_relative_luminance(chip_bg) > 0.1791 {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+    }
+    if wcag_contrast_ratio(accent, chip_bg) >= MIN_CR {
+        return accent;
+    }
+    let target = if srgb_relative_luminance(chip_bg) > 0.1791 {
+        [0.0_f32, 0.0, 0.0]
+    } else {
+        [1.0_f32, 1.0, 1.0]
+    };
+    let lerp = |t: f32| -> [f32; 4] {
+        [
+            (accent[0] + (target[0] - accent[0]) * t).clamp(0.0, 1.0),
+            (accent[1] + (target[1] - accent[1]) * t).clamp(0.0, 1.0),
+            (accent[2] + (target[2] - accent[2]) * t).clamp(0.0, 1.0),
+            accent[3],
+        ]
+    };
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if wcag_contrast_ratio(lerp(mid), chip_bg) >= MIN_CR {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lerp(hi)
 }
 
 /// Keep the summary within the grid, dropping the inset before shortening it.
@@ -1700,30 +1803,6 @@ mod tests {
         ]
     }
 
-    fn srgb_to_linear(channel: f32) -> f64 {
-        let c = f64::from(channel.clamp(0.0, 1.0));
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    }
-
-    /// WCAG 2.1 relative luminance for an sRGB color.
-    fn relative_luminance(rgba: [f32; 4]) -> f64 {
-        0.2126 * srgb_to_linear(rgba[0])
-            + 0.7152 * srgb_to_linear(rgba[1])
-            + 0.0722 * srgb_to_linear(rgba[2])
-    }
-
-    /// WCAG 2.1 contrast ratio in `[1.0, 21.0]`.
-    fn contrast_ratio(a: [f32; 4], b: [f32; 4]) -> f64 {
-        let la = relative_luminance(a);
-        let lb = relative_luminance(b);
-        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-        (hi + 0.05) / (lo + 0.05)
-    }
-
     fn max_rgb_delta_255(a: [f32; 4], b: [f32; 4]) -> f32 {
         (a[0] - b[0])
             .abs()
@@ -1768,7 +1847,7 @@ mod tests {
             // 1) Calm, restrained card surface separation over bg (never invisible
             //    white-on-white clipping, never heavy/busy).
             let card_surf = composite_over(palette.card_fill, bg);
-            let card_bg_contrast = contrast_ratio(card_surf, bg);
+            let card_bg_contrast = wcag_contrast_ratio(card_surf, bg);
             let card_bg_delta = max_rgb_delta_255(card_surf, bg);
             assert!(
                 (1.07..=1.35).contains(&card_bg_contrast),
@@ -1793,7 +1872,7 @@ mod tests {
                 "{name}: card_fill alpha {:.3} drops ANSI/cursor preservation below 93.5%",
                 palette.card_fill[3]
             );
-            let fg_card_contrast = contrast_ratio(fg_on_card, card_surf);
+            let fg_card_contrast = wcag_contrast_ratio(fg_on_card, card_surf);
             assert!(
                 fg_card_contrast >= 4.5,
                 "{name}: fg/card contrast {fg_card_contrast:.2} < 4.5"
@@ -1816,9 +1895,9 @@ mod tests {
             let palette = cards_visual_palette(bg, fg);
             let card_surf = composite_over(palette.card_fill, bg);
             let fg_on_card = composite_over(palette.card_fill, fg);
-            let raw_contrast = contrast_ratio(fg, bg);
-            let card_bg_contrast = contrast_ratio(card_surf, bg);
-            let fg_card_contrast = contrast_ratio(fg_on_card, card_surf);
+            let raw_contrast = wcag_contrast_ratio(fg, bg);
+            let card_bg_contrast = wcag_contrast_ratio(card_surf, bg);
+            let fg_card_contrast = wcag_contrast_ratio(fg_on_card, card_surf);
             assert!(
                 (1.05..=1.35).contains(&card_bg_contrast),
                 "{name}: card/bg contrast {card_bg_contrast:.3} outside [1.05, 1.35]"
@@ -1850,7 +1929,7 @@ mod tests {
                 entry.canonical
             );
             assert!(
-                contrast_ratio(card_surf, bg) <= 1.35,
+                wcag_contrast_ratio(card_surf, bg) <= 1.35,
                 "{}: card surface contrast must remain restrained",
                 entry.canonical
             );
@@ -1859,7 +1938,7 @@ mod tests {
     }
 
     #[test]
-    fn cards_visual_palette_fold_summary_opaque_zero_bleed_and_scrim_recession() {
+    fn cards_visual_palette_fold_summary_and_body_opaque_zero_bleed() {
         for &name in REPRESENTATIVE_THEMES {
             let theme = crate::color::theme_by_name(name)
                 .unwrap_or_else(|| panic!("missing built-in theme {name}"));
@@ -1887,8 +1966,8 @@ mod tests {
             );
 
             // Distinct elevation above both raw bg and expanded Cards.
-            let sum_bg_contrast = contrast_ratio(summary_over_bg, bg);
-            let sum_card_contrast = contrast_ratio(summary_over_bg, card_surf);
+            let sum_bg_contrast = wcag_contrast_ratio(summary_over_bg, bg);
+            let sum_card_contrast = wcag_contrast_ratio(summary_over_bg, card_surf);
             assert!(
                 sum_bg_contrast >= 1.12,
                 "{name}: fold_summary_bg/bg contrast {sum_bg_contrast:.3} < 1.12"
@@ -1900,57 +1979,249 @@ mod tests {
 
             // Readable fold summary label on the opaque bar.
             let summary_fg = composite_over(palette.fold_summary_fg, summary_over_bg);
-            let summary_contrast = contrast_ratio(summary_fg, summary_over_bg);
+            let summary_contrast = wcag_contrast_ratio(summary_fg, summary_over_bg);
             assert!(
                 summary_contrast >= 4.5,
                 "{name}: fold_summary_fg contrast {summary_contrast:.2} < 4.5"
             );
 
-            // Fold body scrim strongly dims remaining hidden rows (> 70% contrast reduction).
-            assert!(palette.fold_body_scrim[3] >= 0.75);
-            let dimmed_fg = composite_over(palette.fold_body_scrim, fg);
-            let orig_contrast = contrast_ratio(fg, bg);
-            let dimmed_contrast = contrast_ratio(dimmed_fg, bg);
-            let contrast_reduction = 1.0 - (dimmed_contrast - 1.0) / (orig_contrast - 1.0);
+            // Opaque fold body veil -> exact 0.0 bleed-through on remaining hidden rows
+            // (`start_vp + 1 .. end_vp`), forming a clean 4-step tonal hierarchy:
+            // bg < fold_body_bg < card_fill < fold_summary_bg.
+            assert_eq!(palette.fold_body_bg[3], 1.0);
+            let body_over_bg = composite_over(palette.fold_body_bg, bg);
+            let body_over_fg = composite_over(palette.fold_body_bg, fg);
+            let body_over_card_fg =
+                composite_over(palette.fold_body_bg, composite_over(palette.card_fill, fg));
+            assert_eq!(
+                max_rgb_delta_255(body_over_bg, body_over_fg),
+                0.0,
+                "{name}: hidden body rows must not bleed through opaque fold_body_bg"
+            );
+            assert_eq!(max_rgb_delta_255(body_over_bg, body_over_card_fg), 0.0);
+            let body_bg_contrast = wcag_contrast_ratio(body_over_bg, bg);
+            let card_bg_contrast = wcag_contrast_ratio(card_surf, bg);
             assert!(
-                contrast_reduction > 0.70,
-                "{name}: fold_body_scrim contrast reduction {:.1}% <= 70%",
-                contrast_reduction * 100.0
+                body_bg_contrast > 1.0 && body_bg_contrast < card_bg_contrast,
+                "{name}: fold_body_bg/bg contrast {body_bg_contrast:.3} must sit between 1.0 and card_fill {card_bg_contrast:.3}"
+            );
+            assert!(
+                max_rgb_delta_255(body_over_bg, bg) >= 4.0,
+                "{name}: fold_body_bg must remain visually distinct from bg"
+            );
+            assert!(
+                max_rgb_delta_255(body_over_bg, summary_over_bg) >= 8.0,
+                "{name}: fold_body_bg must remain visually distinct from fold_summary_bg"
             );
         }
 
-        // Solarized dark/light + every built-in theme: zero bleed, calm elevation, > 70% dim.
+        // Every one of the 60 built-in themes: opaque summary + opaque body veil,
+        // zero glyph bleed-through, and strict 4-step tonal separation.
         for entry in crate::color::BUILTIN_THEMES {
             let bg = rgb_to_rgba(entry.theme.bg());
             let fg = rgb_to_rgba(entry.theme.fg());
             let palette = cards_visual_palette(bg, fg);
             assert_eq!(palette.fold_summary_bg[3], 1.0);
+            assert_eq!(
+                palette.fold_body_bg[3], 1.0,
+                "{}: fold_body_bg must be fully opaque",
+                entry.canonical
+            );
             let summary_bg = composite_over(palette.fold_summary_bg, bg);
             let summary_over_fg = composite_over(palette.fold_summary_bg, fg);
             assert_eq!(max_rgb_delta_255(summary_bg, summary_over_fg), 0.0);
 
-            let card_surf = composite_over(palette.card_fill, bg);
+            let body_over_bg = composite_over(palette.fold_body_bg, bg);
+            let body_over_fg = composite_over(palette.fold_body_bg, fg);
+            assert_eq!(
+                max_rgb_delta_255(body_over_bg, body_over_fg),
+                0.0,
+                "{}: hidden body glyphs must not bleed through fold_body_bg",
+                entry.canonical
+            );
             assert!(
-                contrast_ratio(summary_bg, bg) > contrast_ratio(card_surf, bg),
-                "{}: fold_summary_bg must sit one step above expanded card_fill",
+                max_rgb_delta_255(palette.fold_body_bg, bg) > 0.0,
+                "{}: fold_body_bg must be strictly distinct from bg",
+                entry.canonical
+            );
+            assert!(
+                max_rgb_delta_255(palette.fold_body_bg, palette.fold_summary_bg) > 0.0,
+                "{}: fold_body_bg must be strictly distinct from fold_summary_bg",
+                entry.canonical
+            );
+
+            let card_surf = composite_over(palette.card_fill, bg);
+            let body_bg_cr = wcag_contrast_ratio(palette.fold_body_bg, bg);
+            let card_bg_cr = wcag_contrast_ratio(card_surf, bg);
+            let sum_bg_cr = wcag_contrast_ratio(summary_bg, bg);
+            assert!(
+                body_bg_cr > 1.0 && body_bg_cr < card_bg_cr && card_bg_cr < sum_bg_cr,
+                "{}: expected 4-step tonal hierarchy bg < fold_body_bg ({body_bg_cr:.3}) < card ({card_bg_cr:.3}) < fold_summary ({sum_bg_cr:.3})",
                 entry.canonical
             );
             let summary_fg = composite_over(palette.fold_summary_fg, summary_bg);
             assert!(
-                contrast_ratio(summary_fg, summary_bg) >= 3.5,
+                wcag_contrast_ratio(summary_fg, summary_bg) >= 3.5,
                 "{}: fold summary text fell below 3.5:1",
                 entry.canonical
             );
+        }
+    }
 
-            let dimmed_fg = composite_over(palette.fold_body_scrim, fg);
-            let orig_contrast = contrast_ratio(fg, bg);
-            let dimmed_contrast = contrast_ratio(dimmed_fg, bg);
-            let reduction = 1.0 - (dimmed_contrast - 1.0) / (orig_contrast - 1.0);
+    #[test]
+    fn ensure_badge_contrast_enforces_wcag_aa_and_preserves_passing_accents() {
+        // 1) Already-AA accents stay bit-for-bit unchanged (zero visual drift on
+        //    passing dark themes and already-passing light accents).
+        for &(name, ansi_idx, label) in &[
+            ("tokyo-night", 2_usize, "success"),
+            ("tokyo-night", 1, "danger"),
+            ("catppuccin-mocha", 2, "success"),
+            ("catppuccin-mocha", 1, "danger"),
+            ("rose-pine-dawn", 2, "success"),
+        ] {
+            let theme = crate::color::theme_by_name(name)
+                .unwrap_or_else(|| panic!("missing built-in theme {name}"));
+            let palette = cards_visual_palette(rgb_to_rgba(theme.bg()), rgb_to_rgba(theme.fg()));
+            let accent = rgb_to_rgba(theme.ansi(ansi_idx));
             assert!(
-                reduction > 0.70,
-                "{}: fold scrim contrast reduction {:.1}% <= 70%",
-                entry.canonical,
-                reduction * 100.0
+                wcag_contrast_ratio(accent, palette.badge_chip_bg) >= 4.55,
+                "{name} {label} expected to pass WCAG AA natively"
+            );
+            assert_eq!(
+                ensure_badge_contrast(accent, palette.badge_chip_bg),
+                accent,
+                "{name} {label} must remain bit-for-bit unchanged"
+            );
+        }
+
+        // 2) Light-theme accents that fail AA natively are lifted to >= 4.5:1
+        //    while preserving hue dominance and alpha.
+        for &(name, ansi_idx, label, dominant_channel) in &[
+            ("one-light", 2_usize, "success", 1_usize),
+            ("one-light", 1, "danger", 0),
+            ("solarized-light", 2, "success", 1),
+            ("solarized-light", 1, "danger", 0),
+            ("rose-pine-dawn", 1, "danger", 0),
+        ] {
+            let theme = crate::color::theme_by_name(name)
+                .unwrap_or_else(|| panic!("missing built-in theme {name}"));
+            let palette = cards_visual_palette(rgb_to_rgba(theme.bg()), rgb_to_rgba(theme.fg()));
+            let accent = rgb_to_rgba(theme.ansi(ansi_idx));
+            let orig_cr = wcag_contrast_ratio(accent, palette.badge_chip_bg);
+            assert!(
+                orig_cr < 4.5,
+                "{name} {label} expected to start below 4.5:1, got {orig_cr:.2}"
+            );
+            let adjusted = ensure_badge_contrast(accent, palette.badge_chip_bg);
+            let new_cr = wcag_contrast_ratio(adjusted, palette.badge_chip_bg);
+            assert!(
+                new_cr >= 4.5,
+                "{name} {label} adjusted contrast {new_cr:.2} < 4.5"
+            );
+            assert_eq!(adjusted[3], accent[3]);
+            for (ch, &val) in adjusted[..3].iter().enumerate() {
+                if ch != dominant_channel {
+                    assert!(
+                        adjusted[dominant_channel] > val,
+                        "{name} {label}: dominant channel {dominant_channel} lost hue dominance in {adjusted:?}"
+                    );
+                }
+            }
+        }
+
+        // 3) Universal WCAG AA guarantee across all 60 built-in themes for both
+        //    `color::success()` (ANSI 2) and `color::danger()` (ANSI 1), including
+        //    after compositing `badge_chip_bg` over `card_fill` and 8-bit UNORM
+        //    quantization.
+        let quantize_u8 = |c: [f32; 4]| -> [f32; 4] {
+            [
+                (c[0] * 255.0).round() / 255.0,
+                (c[1] * 255.0).round() / 255.0,
+                (c[2] * 255.0).round() / 255.0,
+                c[3],
+            ]
+        };
+        for entry in crate::color::BUILTIN_THEMES {
+            let bg = rgb_to_rgba(entry.theme.bg());
+            let fg = rgb_to_rgba(entry.theme.fg());
+            let palette = cards_visual_palette(bg, fg);
+            let card_surf = composite_over(palette.card_fill, bg);
+            let chip_over_card = composite_over(palette.badge_chip_bg, card_surf);
+            for (label, ansi_idx) in [("success", 2_usize), ("danger", 1)] {
+                let accent = rgb_to_rgba(entry.theme.ansi(ansi_idx));
+                let adjusted = ensure_badge_contrast(accent, palette.badge_chip_bg);
+                assert_eq!(adjusted[3], accent[3]);
+                let cr_chip = wcag_contrast_ratio(adjusted, palette.badge_chip_bg);
+                let cr_comp = wcag_contrast_ratio(adjusted, chip_over_card);
+                let cr_u8 =
+                    wcag_contrast_ratio(quantize_u8(adjusted), quantize_u8(palette.badge_chip_bg));
+                assert!(
+                    cr_chip >= 4.5 && cr_comp >= 4.5 && cr_u8 >= 4.5,
+                    "{} {label}: WCAG AA contrast failed (chip={cr_chip:.2}, over_card={cr_comp:.2}, u8={cr_u8:.2})",
+                    entry.canonical
+                );
+                for (i, (&ai, &bi)) in accent[..3].iter().zip(&adjusted[..3]).enumerate() {
+                    for (j, (&aj, &bj)) in accent[..3].iter().zip(&adjusted[..3]).enumerate() {
+                        if ai > aj {
+                            assert!(
+                                bi > bj,
+                                "{} {label}: channel ordering {i} > {j} lost ({accent:?} -> {adjusted:?})",
+                                entry.canonical
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4) Non-finite inputs degrade safely to finite fallbacks, and extreme
+        //    synthetic low-contrast pairs still reach WCAG AA >= 4.5:1.
+        let dark_chip = [0.08, 0.09, 0.12, 0.94];
+        let light_chip = [0.92, 0.92, 0.94, 0.94];
+        for bad_accent in [
+            [f32::NAN, 0.5, 0.5, 1.0],
+            [0.5, f32::INFINITY, 0.5, 1.0],
+            [0.5, 0.5, 0.5, f32::NEG_INFINITY],
+        ] {
+            for chip in [dark_chip, light_chip] {
+                let fallback = ensure_badge_contrast(bad_accent, chip);
+                assert!(
+                    fallback.iter().all(|c| c.is_finite()),
+                    "non-finite accent produced non-finite fallback: {fallback:?}"
+                );
+                assert!(
+                    wcag_contrast_ratio(fallback, chip) >= 4.5,
+                    "fallback {fallback:?} failed WCAG AA on chip {chip:?}"
+                );
+            }
+        }
+        let bad_both = [f32::NAN, 1.5, -0.5, f32::INFINITY];
+        for bad_chip in [
+            [f32::NAN, 0.2, 0.2, 1.0],
+            [0.2, f32::INFINITY, 0.2, 1.0],
+            [0.2, 0.2, f32::NEG_INFINITY, 1.0],
+        ] {
+            let safe = ensure_badge_contrast([0.3, 0.7, 0.4, 1.0], bad_chip);
+            assert!(
+                safe.iter()
+                    .all(|c| c.is_finite() && (0.0..=1.0).contains(c)),
+                "non-finite chip_bg produced unsafe output: {safe:?}"
+            );
+            assert_eq!(safe, [0.3, 0.7, 0.4, 1.0]);
+            let sanitized = ensure_badge_contrast(bad_both, bad_chip);
+            assert_eq!(sanitized, [1.0, 1.0, 0.0, 1.0]);
+        }
+        for (accent, chip) in [
+            ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]),
+            ([1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]),
+            ([0.46, 0.46, 0.46, 1.0], [0.46, 0.46, 0.46, 1.0]),
+        ] {
+            let adjusted = ensure_badge_contrast(accent, chip);
+            assert!(adjusted.iter().all(|c| c.is_finite()));
+            assert_eq!(adjusted[3], accent[3]);
+            assert!(
+                wcag_contrast_ratio(adjusted, chip) >= 4.5,
+                "extreme pair ({accent:?}, {chip:?}) -> {adjusted:?} failed WCAG AA"
             );
         }
     }
@@ -1971,14 +2242,14 @@ mod tests {
                 let expanded = composite_over(palette.caret_fg, surf);
                 let folded = composite_over(palette.caret_folded_fg, surf);
                 assert!(
-                    contrast_ratio(expanded, surf) >= 4.5,
+                    wcag_contrast_ratio(expanded, surf) >= 4.5,
                     "{name}: expanded caret over {label} contrast {:.2} < 4.5",
-                    contrast_ratio(expanded, surf)
+                    wcag_contrast_ratio(expanded, surf)
                 );
                 assert!(
-                    contrast_ratio(folded, surf) >= 4.5,
+                    wcag_contrast_ratio(folded, surf) >= 4.5,
                     "{name}: folded caret over {label} contrast {:.2} < 4.5",
-                    contrast_ratio(folded, surf)
+                    wcag_contrast_ratio(folded, surf)
                 );
             }
         }
