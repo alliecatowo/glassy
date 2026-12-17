@@ -49,9 +49,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: alliecatowo/claude-review-gate-action
-          ref: 6555ba789e34bfeca51a93dccd9e6047fba9cf51
+          ref: f7fdcea0483468430ed74a0dd9ba36d29d96d897  # rc.2 plus verified file permalinks
           path: engine
-          sparse-checkout: src/claude_review_gate
+          sparse-checkout: |
+            src/claude_review_gate
+            .github/approvabot
           persist-credentials: false
       - name: Review the exact successful CI pair
         id: review
@@ -109,6 +111,40 @@ jobs:
                   raise ValueError()
 
 
+          class Unattachable(Exception):
+              """GitHub refused a review because a line comment did not resolve."""
+
+
+          def unique(pairs):
+              require(len(dict(pairs)) == len(pairs))
+              return dict(pairs)
+
+
+          def load(raw, pr, head, base):
+              """Recheck the whole report. It carries model text and is never trusted as Markdown."""
+              require(0 < len(raw) <= 64000)
+              review = json.loads(base64.b64decode(raw, validate=True).decode(), object_pairs_hook=unique)
+              require(set(review) == {"v", "pr", "head", "base", "body", "fallback", "comments"})
+              require([review["v"], str(review["pr"]), review["head"], review["base"]] == [1, pr, head, base])
+              for text in (review["body"], review["fallback"]):
+                  require(type(text) is str and len(text.encode()) <= 16000 and "<!--" not in text)
+              comments = review["comments"]
+              require(type(comments) is list and len(comments) <= 10)
+              for item in comments:
+                  require(set(item) == {"id", "path", "line", "side", "body"})
+                  name, text = item["path"], item["body"]
+                  require(re.fullmatch("[0-9a-f]{16}", item["id"]))
+                  require(type(item["line"]) is int and item["line"] > 0 and item["side"] in ("LEFT", "RIGHT"))
+                  require(type(name) is str and name and not re.search(r"[\x00-\x1f\x7f]", name))
+                  require(name[0] != "/" and ".." not in name.split("/"))
+                  require(type(text) is str and 0 < len(text.encode()) <= 8000 and "<!--" not in text)
+                  if "```" in text:
+                      require(item["side"] == "RIGHT" and not name.startswith(".github/"))
+                      require(text.count("```") == 2 and re.search(r"\n\n```suggestion\n[^\n]+\n```\Z", text))
+              require(len({item["id"] for item in comments}) == len(comments))
+              return review
+
+
           def api(path, data=None):
               conn = http.client.HTTPSConnection("api.github.com", timeout=15)
               try:
@@ -118,6 +154,8 @@ jobs:
                   conn.request("GET" if data is None else "POST", "/repos/alliecatowo/glassy" + path,
                                body=None if data is None else json.dumps(data).encode(), headers=headers)
                   response = conn.getresponse()
+                  if response.status == 422 and data is not None and data.get("comments"):
+                      raise Unattachable()
                   require(response.status == 200)
                   require('rel="next"' not in (response.getheader("Link") or ""))
                   raw = response.read(2097153)
@@ -172,9 +210,8 @@ jobs:
               require(e["GITHUB_SHA"] == e["GITHUB_WORKFLOW_SHA"] == base)
               require(e["GITHUB_EVENT_NAME"] == "workflow_run" and e["GITHUB_RUN_ATTEMPT"] == "1")
               require(e["CLEAN"] in ("true", "false"))
-              report = base64.b64decode(e["REPORT"], validate=True).decode()
-              require(0 < len(report.encode()) <= 12000 and "<!--" not in report)
-              require(f"PR #{pr} " in report and f"Head `{head}` on base `{base}`" in report)
+              report = load(e["REPORT"], pr, head, base)
+              require(e["CLEAN"] != "true" or not (report["comments"] or report["body"] or report["fallback"]))
               marker = f"<!-- approvabot:{pr}:{base}:{head} -->"
               path = f"/pulls/{pr}"
               reviews = api(path + "/reviews?per_page=100")
@@ -195,8 +232,21 @@ jobs:
               approve = (approve and live["draft"] is False and live["mergeable"] is True
                          and live["mergeable_state"] == "clean" and main["protection"]["enabled"] is False)
               event = "APPROVE" if approve else "COMMENT"
-              body = marker + "\nAutomated review by ApprovaBot via GitHub Actions. Human review rules still apply.\n\n" + report
-              posted = api(path + "/reviews", {"event": event, "commit_id": head, "body": body})
+              comments = [{"path": c["path"], "line": c["line"], "side": c["side"],
+                           "body": f"{c['body']}\n\n<!-- approvabot-finding:{c['id']} -->"}
+                          for c in report["comments"]]
+              if not approve and not comments and not report["body"]:
+                  return None
+              body = "No blocking findings." if approve else report["body"]
+              data = {"event": event, "commit_id": head, "body": marker + "\n" + body}
+              try:
+                  posted = api(path + "/reviews", dict(data, comments=comments) if comments else data)
+              except Unattachable:
+                  # Re-enter all freshness checks exactly once, without lines or approval.
+                  require(event == "COMMENT" and comments)
+                  report.update(body=report["fallback"], comments=[])
+                  encoded = base64.b64encode(json.dumps(report).encode()).decode()
+                  return publish(dict(e, REPORT=encoded, CLEAN="false"))
               require(posted["commit_id"] == head and posted["user"]["login"] == "github-actions[bot]")
               require(posted["state"] == ("APPROVED" if approve else "COMMENTED"))
               return "Automated approval recorded" if approve else "Automated comment recorded"
