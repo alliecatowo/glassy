@@ -146,7 +146,13 @@ main() {
     info "Downloading SHA256SUMS…"
     if curl -fsSL -o "$tmpdir/SHA256SUMS" "$sums_url" 2>/dev/null; then
         local expected
-        expected="$(grep " ${asset}$" "$tmpdir/SHA256SUMS" | awk '{print $1}')"
+        # Match the exact asset filename (tolerate binary-mode '*' prefix in GNU
+        # sha256sum output) without failing under `set -euo pipefail` when absent.
+        expected="$(awk -v asset="$asset" '{
+            file = $2;
+            sub(/^\*/, "", file);
+            if (file == asset) { print $1; exit }
+        }' "$tmpdir/SHA256SUMS")"
         if [ -n "$expected" ]; then
             info "Verifying checksum…"
             verify_sha256 "$tmpdir/$asset" "$expected"
@@ -171,7 +177,7 @@ main() {
 
     # PATH hint.
     if [ -z "${NO_MODIFY_PATH:-}" ]; then
-        if ! printf '%s' ":${PATH}:" | grep -q ":${install_dir}:"; then
+        if ! printf '%s' ":${PATH}:" | grep -Fq ":${install_dir}:"; then
             printf '\n\033[1;33mnote:\033[0m %s is not on your PATH.\n' "$install_dir"
             printf '      Add it with:\n\n'
             printf '        export PATH="%s:$PATH"\n\n' "$install_dir"
