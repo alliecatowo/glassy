@@ -12,7 +12,7 @@ import sys
 import urllib.parse
 
 REPO = "alliecatowo/glassy"
-MODEL = "claude-haiku-5-5"
+MODEL = "claude-sonnet-5-5"
 DIGEST = "6bdd563327972511be76340173825ee94fcf5b2fc6271f631693235a31f45986"
 OUTPUT_LIMIT = 768
 MAX_PATCH_BYTES = 12000

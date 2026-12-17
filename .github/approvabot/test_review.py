@@ -84,7 +84,10 @@ class TestReview(unittest.TestCase):
         self.assertLessEqual(len(body), 24000)
         self.assertIn(b"value = 2", body)
         self.assertNotIn(b"never forward this", body)
-        self.assertNotIn("tools", json.loads(body))
+        payload = json.loads(body)
+        self.assertNotIn("tools", payload)
+        self.assertEqual(payload["model"], "claude-sonnet-5-5")
+        self.assertEqual(payload["thinking"], {"type": "between_tools"})
         return dict(type="message", role="assistant", model=review.MODEL, stop_reason="end_turn",
                     content=[dict(type="text", text=json.dumps(self.verdict))],
                     usage=dict(input_tokens=800, output_tokens=90))
