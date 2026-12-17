@@ -170,6 +170,10 @@ impl App {
         // see `App::status_bar_inputs` (chrome.rs) for the full field list.
         let sb_inputs = self.status_bar_inputs();
 
+        // Synchronize fold state with the active tab/pane identity and clear
+        // generation before building command-block overlays for this frame.
+        self.sync_fold_state();
+
         // Command-block badges + fold ranges (OSC 133/633 shell integration),
         // plus the opt-in card chrome bands (`command_blocks = cards`). Built
         // here under the `&self` borrow so the renderer gets plain owned data.

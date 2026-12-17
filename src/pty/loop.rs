@@ -319,6 +319,11 @@ pub(crate) fn run_loop(
     // place of glassy's own grid-scrape. `None` when no 633;E has arrived since
     // the last `C` (either a 133-only session, or between commands).
     let mut pending_e_cmdline: Option<String> = None;
+    // Stateful VT-stream scanner for primary-screen full erases (`CSI 2J`/`3J`)
+    // and terminal reset (`ESC c`), tracking inline alt-screen transitions
+    // (`?1049`, matching `vte 0.15.0` / `alacritty_terminal 0.26.0`) across
+    // read boundaries so TUI clears never wipe primary-screen command blocks.
+    let mut erase_scanner = scan::PrimaryEraseScanner::new();
     // ---- End command-zone capture -----------------------------------------------
 
     'main: loop {
@@ -492,6 +497,20 @@ pub(crate) fn run_loop(
                                             None => {}
                                         }
 
+                                        // Wipe stale OSC 133/633 prompt/command-block rows
+                                        // on primary-screen full erase (`CSI 2J`/`3J`)
+                                        // or terminal reset (`ESC c`), while tracking
+                                        // alt-screen transitions across reads so a TUI
+                                        // clearing the alternate screen preserves primary
+                                        // command blocks.
+                                        if erase_scanner.scan(&bytes) {
+                                            if let Ok(mut p) = prompts.lock() {
+                                                p.clear();
+                                            }
+                                            cmd_start = None;
+                                            last_command = None;
+                                            pending_e_cmdline = None;
+                                        }
                                         // A full screen erase (CSI 2J / 3J) or terminal
                                         // reset (RIS, ESC c) wipes the content images sit
                                         // on, so drop placements at that point in the
@@ -586,6 +605,12 @@ pub(crate) fn run_loop(
                                         proxy.send_user(crate::pty::UserEvent::Cwd(proxy.id, path));
                                     }
                                     crate::image::TapEvent::SemanticMark(mark, exit, source) => {
+                                        if term.mode().contains(
+                                            alacritty_terminal::term::TermMode::ALT_SCREEN,
+                                        ) || erase_scanner.is_alt_screen()
+                                        {
+                                            continue;
+                                        }
                                         if !mark_guard.accept(source) {
                                             continue;
                                         }
@@ -660,6 +685,12 @@ pub(crate) fn run_loop(
                                         ));
                                     }
                                     crate::image::TapEvent::CommandLine(cmd) => {
+                                        if term.mode().contains(
+                                            alacritty_terminal::term::TermMode::ALT_SCREEN,
+                                        ) || erase_scanner.is_alt_screen()
+                                        {
+                                            continue;
+                                        }
                                         if mark_guard.allows(crate::image::MarkSource::Osc633) {
                                             pending_e_cmdline = Some(cmd);
                                         }

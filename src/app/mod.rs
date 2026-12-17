@@ -34,7 +34,12 @@ use crate::renderer::{
     CursorOverlay, Decorations, LigatureCell, Renderer, SurfaceError, UnderlineStyle,
 };
 
-pub use command_blocks::chrome_enabled as command_blocks_chrome_enabled;
+pub use command_blocks::{
+    FoldCaretPlacement, FoldState, apply_command_blocks_reload,
+    chrome_enabled as command_blocks_chrome_enabled, command_block_badge_x,
+    command_block_left_rail_span, fold_caret_placement, fold_caret_placement_with_rail,
+    sync_fold_owner,
+};
 pub use helpers::build_grapheme;
 pub use input::selection_to_html;
 pub use keys::chord_from_event;
@@ -1095,6 +1100,12 @@ pub struct App {
     /// command palette. Per-pane fold state for split tabs is a follow-up; for
     /// now this tracks the focused pane's blocks.
     fold_state: command_blocks::FoldState,
+    /// Active `(active_tab_id, prompts_ptr, prompt_generation)` owner for
+    /// [`Self::fold_state`]. Whenever the user switches tabs/panes or a
+    /// primary-screen clear (`CSI 2J`/`3J` or `ESC c`) clears `PromptTracker`
+    /// and bumps its `generation`, `sync_fold_state` resets `fold_state` so
+    /// stale folds never leak across panes or linger after a clear.
+    fold_owner: (usize, usize, u64),
 
     // --- Scrollback minimap / overview strip (P2) ----------------------------
     /// Incrementally-cached downsample of the scrollback (one colour per buffer

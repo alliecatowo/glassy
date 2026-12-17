@@ -58,19 +58,19 @@ pub fn chrome_enabled(
 /// Set of folded command blocks for one session, keyed by the block's prompt
 /// row (a stable-enough identity within a session's scrollback lifetime).
 #[derive(Default)]
-pub(crate) struct FoldState {
+pub struct FoldState {
     /// Absolute prompt rows whose command output is folded.
     folded: std::collections::HashSet<i32>,
 }
 
 impl FoldState {
     /// Whether the block anchored at `prompt_row` is currently folded.
-    pub(crate) fn is_folded(&self, prompt_row: i32) -> bool {
+    pub fn is_folded(&self, prompt_row: i32) -> bool {
         self.folded.contains(&prompt_row)
     }
 
     /// Toggle the fold state of the block at `prompt_row`. Returns the new state.
-    pub(crate) fn toggle(&mut self, prompt_row: i32) -> bool {
+    pub fn toggle(&mut self, prompt_row: i32) -> bool {
         if self.folded.remove(&prompt_row) {
             false
         } else {
@@ -81,7 +81,7 @@ impl FoldState {
 
     /// Whether any block is folded (drives whether the render path does the extra
     /// per-row fold work at all).
-    pub(crate) fn any(&self) -> bool {
+    pub fn any(&self) -> bool {
         !self.folded.is_empty()
     }
 }
@@ -307,6 +307,9 @@ impl App {
     /// the click landed inside the grid proper (not the margin), or no
     /// finished block's row range covers the clicked row.
     pub(crate) fn command_block_gutter_click_at(&self, x: f64, y: f64) -> Option<i32> {
+        if self.focused_pane_rect().is_some() {
+            return None;
+        }
         let alt = self.term_mode().contains(TermMode::ALT_SCREEN);
         let (show_badges, show_folds, show_cards) = chrome_enabled(
             self.config.command_blocks,
@@ -319,19 +322,10 @@ impl App {
         }
         let renderer = self.renderer.as_ref()?;
         let pad_l = renderer.pad_left() as f64;
-        let ox = self
-            .focused_pane_rect()
-            .map(|r| r.x as f64 + renderer.pad() as f64)
-            .unwrap_or(pad_l);
         // Only the padding strip immediately left of column 0 is the
         // affordance; a click inside the grid falls through to normal text
         // selection (handled by the caller).
-        let strip_w = if self.focused_pane_rect().is_some() {
-            renderer.pad() as f64
-        } else {
-            pad_l
-        };
-        if x < ox - strip_w || x >= ox {
+        if !(0.0..pad_l).contains(&x) {
             return None;
         }
         let (_, row) = self.px_to_cell(x, y);
@@ -340,6 +334,27 @@ impl App {
         let abs_row = row as i32 + display_offset;
         let guard = pty.prompts.lock().ok()?;
         block_at_abs_row(&guard.blocks, abs_row)
+    }
+
+    /// Synchronize [`App::fold_state`] with the active tab/pane's
+    /// [`PromptTracker`](crate::pty::PromptTracker) identity and clear
+    /// generation so stale folds never leak across tab/pane switches or survive
+    /// a primary-screen erase (`CSI 2J`/`3J` or `ESC c`).
+    pub(crate) fn sync_fold_state(&mut self) {
+        let active_owner = match self.pty.as_ref() {
+            Some(p) => {
+                let Ok(g) = p.prompts.lock() else {
+                    return;
+                };
+                (
+                    self.active_id,
+                    Arc::as_ptr(&p.prompts) as usize,
+                    g.generation,
+                )
+            }
+            None => (self.active_id, 0, 0),
+        };
+        sync_fold_owner(&mut self.fold_state, &mut self.fold_owner, active_owner);
     }
 
     /// Select a finished command's output (`output_row + 1 ..= end_row`, the
@@ -409,6 +424,9 @@ impl App {
                 });
             }
         }
+        // Sync fold owner BEFORE toggling so the first render frame sees the
+        // matching owner and does not reset this demo fold.
+        self.sync_fold_state();
         // Fold the failing block so the fold overlay is visible too. Done after
         // the `if let` (whose `self.pty` borrow ends at the closing brace of the
         // let-chain) so it does not collide with this `&mut self` access.
@@ -469,6 +487,7 @@ impl App {
         if !show_folds {
             return;
         }
+        self.sync_fold_state();
         if let Some(prompt_row) = self.foldable_block_at_view() {
             self.fold_state.toggle(prompt_row);
             self.force_full_redraw = true;
@@ -495,10 +514,18 @@ impl App {
         let m = renderer.cell_metrics();
         let cw = m.width;
         let chh = m.height;
-        let pad = renderer.pad();
+        let pad_l = renderer.pad_left();
+        let pad_t = renderer.pad_top();
         let goy = renderer.grid_origin_y();
         let (sw, _sh) = renderer.surface_size();
         let grid_w = cols as f32 * cw;
+        let rail_span = if bands.is_empty() {
+            None
+        } else {
+            command_block_left_rail_span(pad_l, cw)
+        };
+        let rail_reserve = rail_span.map(|(_, rw)| rw + 2.0).unwrap_or(0.0);
+        let caret_placement = fold_caret_placement_with_rail(pad_l, cw, rail_reserve);
 
         // 0) Card chrome bands (`command_blocks = cards`): a subtle glass tint
         //    across the block's width plus a colored left rail, painted first so
@@ -511,7 +538,7 @@ impl App {
             if band.start_vp >= rows {
                 continue;
             }
-            let y0 = band.start_vp as f32 * chh + pad + goy;
+            let y0 = band.start_vp as f32 * chh + pad_t + goy;
             let h = (band.end_vp.min(rows) - band.start_vp) as f32 * chh;
             if h <= 0.0 {
                 continue;
@@ -520,19 +547,18 @@ impl App {
             // math the GUI's own raised-surface fills use, at a much lower
             // alpha since this sits over live terminal text rather than chrome.
             let tint = gui::glass_elevate(color::default_bg(), 0.10);
-            renderer.push_overlay_px(pad, y0, grid_w, h, [tint[0], tint[1], tint[2], 0.10]);
-            // Left accent rail in the gutter, colored by exit status (mirrors
-            // the badge's own success/failure coloring) so the card and its
-            // badge read as one unit.
-            let rail_w = (cw * 0.25).max(2.0);
-            let rx = (pad - rail_w).max(0.0);
-            renderer.push_overlay_px(
-                rx,
-                y0,
-                rail_w,
-                h,
-                [band.accent[0], band.accent[1], band.accent[2], 0.55],
-            );
+            renderer.push_overlay_px(pad_l, y0, grid_w, h, [tint[0], tint[1], tint[2], 0.10]);
+            // Left accent rail strictly inside the left margin (never overlapping
+            // column 0 glyphs), colored by exit status so card + badge read as one.
+            if let Some((rx, rw)) = rail_span {
+                renderer.push_overlay_px(
+                    rx,
+                    y0,
+                    rw,
+                    h,
+                    [band.accent[0], band.accent[1], band.accent[2], 0.55],
+                );
+            }
         }
 
         // 1) Folded output ranges: dim the body and stamp a summary bar on the
@@ -541,7 +567,7 @@ impl App {
             if fr.start_vp >= rows {
                 continue;
             }
-            let y0 = fr.start_vp as f32 * chh + pad + goy;
+            let y0 = fr.start_vp as f32 * chh + pad_t + goy;
             let h = (fr.end_vp.min(rows) - fr.start_vp) as f32 * chh;
             if h <= 0.0 {
                 continue;
@@ -551,10 +577,10 @@ impl App {
             // scrim lightens (recedes) instead of blacking the row out under the
             // dark fg_dim() summary text.
             let bg = color::default_bg();
-            renderer.push_overlay_px(pad, y0, grid_w, h, [bg[0], bg[1], bg[2], 0.55]);
+            renderer.push_overlay_px(pad_l, y0, grid_w, h, [bg[0], bg[1], bg[2], 0.55]);
             // Summary text on the first hidden row.
             let summary = format!("\u{25B8} {} lines hidden", fr.hidden_lines); // ▸
-            let tx = (pad + cw).round();
+            let tx = (pad_l + cw).round();
             let ty = y0.round();
             renderer.push_overlay_glyph_px_str(tx, ty, &summary, gui::fg_dim());
         }
@@ -564,19 +590,29 @@ impl App {
             if b.vp_row >= rows {
                 continue;
             }
-            let y = b.vp_row as f32 * chh + pad + goy;
-            // Fold caret in the left gutter (within pad) for foldable blocks.
-            if b.foldable {
+            let y = b.vp_row as f32 * chh + pad_t + goy;
+            // Fold caret: draw in the left margin ONLY when enough room exists
+            // strictly left of column 0 (and any card left rail); otherwise
+            // prefix it inline to the right-aligned badge chip.
+            let badge_label: std::borrow::Cow<'_, str> = if b.foldable {
                 let caret = if b.folded { '\u{25B8}' } else { '\u{25BE}' }; // ▸ / ▾
-                let gx = (pad - cw).max(0.0);
-                renderer.push_overlay_glyph_px(gx.round(), y.round(), caret, gui::fg_dim());
-            }
-            // Right-aligned badge text inside the grid's right edge.
-            let w = renderer.text_width_px(&b.text);
-            let bx = (pad + grid_w - w - cw * 0.5).max(pad);
-            // Keep the badge on-screen even with narrow surfaces.
-            let bx = bx.min(sw as f32 - w);
-            renderer.push_overlay_glyph_px_str(bx.round(), y.round(), &b.text, b.color);
+                match caret_placement {
+                    FoldCaretPlacement::LeftGutter { x } => {
+                        renderer.push_overlay_glyph_px(x, y.round(), caret, gui::fg_dim());
+                        std::borrow::Cow::Borrowed(&b.text)
+                    }
+                    FoldCaretPlacement::InlineWithBadge => {
+                        std::borrow::Cow::Owned(format!("{caret} {}", b.text))
+                    }
+                }
+            } else {
+                std::borrow::Cow::Borrowed(&b.text)
+            };
+            // Right-aligned badge text inside the grid's right edge, clamped
+            // within the surface while never crossing left of `pad_left`.
+            let w = renderer.text_width_px(&badge_label);
+            let bx = command_block_badge_x(pad_l, grid_w, sw as f32, w, cw);
+            renderer.push_overlay_glyph_px_str(bx.round(), y.round(), &badge_label, b.color);
         }
     }
 }
@@ -584,6 +620,122 @@ impl App {
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
+
+/// Where the command-block fold caret (`▾` / `▸`) is drawn so it never
+/// overlaps column-0 prompt glyphs or a card-mode left accent rail.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FoldCaretPlacement {
+    /// Left padding is wide enough (`pad_left.floor() - rail_reserve >= cell_w`):
+    /// draw in the left margin at integer pixel `x`, strictly left of column 0
+    /// (and any card left rail).
+    LeftGutter { x: f32 },
+    /// Left margin is narrower than one cell (after any rail reservation):
+    /// prefix the caret to the right-aligned exit-status badge instead of
+    /// colliding with column 0.
+    InlineWithBadge,
+}
+
+/// Compute the `(x, width)` pixel span for the card-mode left accent rail,
+/// kept strictly inside `[0.0, pad_left.floor()]` so it never bleeds onto
+/// column-0 glyphs. Returns `None` when fewer than 1 px of left margin exists
+/// or `cell_w <= 0.0`.
+pub fn command_block_left_rail_span(pad_left: f32, cell_w: f32) -> Option<(f32, f32)> {
+    let col0_x = pad_left.floor().max(0.0);
+    if col0_x < 1.0 || cell_w <= 0.0 {
+        return None;
+    }
+    let rail_w = (cell_w * 0.25).max(2.0).min(col0_x);
+    let rx = (col0_x - rail_w).max(0.0);
+    Some((rx, rail_w))
+}
+
+/// Choose fold-caret placement from `pad_left` and `cell_w` without risking
+/// column-0 glyph collisions.
+pub fn fold_caret_placement(pad_left: f32, cell_w: f32) -> FoldCaretPlacement {
+    fold_caret_placement_with_rail(pad_left, cell_w, 0.0)
+}
+
+/// Choose fold-caret placement from `pad_left`, `cell_w`, and an optional right
+/// reservation `rail_reserve` (used when `command_blocks = cards` paints a left
+/// accent rail immediately left of column 0).
+pub fn fold_caret_placement_with_rail(
+    pad_left: f32,
+    cell_w: f32,
+    rail_reserve: f32,
+) -> FoldCaretPlacement {
+    let avail = pad_left.floor() - rail_reserve.max(0.0);
+    if cell_w > 0.0 && avail >= cell_w {
+        FoldCaretPlacement::LeftGutter {
+            x: (avail - cell_w).floor().max(0.0),
+        }
+    } else {
+        FoldCaretPlacement::InlineWithBadge
+    }
+}
+
+/// Compute the right-aligned X pixel coordinate for a command-block badge,
+/// keeping it within `surface_w` while never crossing left of `pad_left`.
+pub fn command_block_badge_x(
+    pad_left: f32,
+    grid_w: f32,
+    surface_w: f32,
+    badge_w: f32,
+    cell_w: f32,
+) -> f32 {
+    (pad_left + grid_w - badge_w - cell_w * 0.5)
+        .min(surface_w - badge_w)
+        .max(pad_left)
+}
+
+/// Apply live config-reload updates for `command_blocks`, `command_badges`, and
+/// `command_fold`, clearing any active folds when blocks or folding are turned
+/// off. Returns `true` whenever any of the three settings changed (even when no
+/// block is currently folded, so badge/caret visibility repaints).
+pub fn apply_command_blocks_reload(
+    config: &mut Config,
+    fold_state: &mut FoldState,
+    new_blocks: CommandBlocksMode,
+    new_badges: bool,
+    new_fold: bool,
+) -> bool {
+    let mut changed = false;
+    if new_badges != config.command_badges {
+        config.command_badges = new_badges;
+        changed = true;
+    }
+    if new_blocks != config.command_blocks {
+        config.command_blocks = new_blocks;
+        if config.command_blocks == CommandBlocksMode::Off && fold_state.any() {
+            *fold_state = FoldState::default();
+        }
+        changed = true;
+    }
+    if new_fold != config.command_fold {
+        config.command_fold = new_fold;
+        if !config.command_fold && fold_state.any() {
+            *fold_state = FoldState::default();
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Reset `fold_state` whenever the active pane/tab identity or `PromptTracker`
+/// clear generation changes (`(active_tab_id, prompts_ptr, prompt_generation)`).
+/// Returns `true` when `fold_owner` changed and `fold_state` was cleared.
+pub fn sync_fold_owner(
+    fold_state: &mut FoldState,
+    fold_owner: &mut (usize, usize, u64),
+    active_owner: (usize, usize, u64),
+) -> bool {
+    if *fold_owner != active_owner {
+        *fold_owner = active_owner;
+        *fold_state = FoldState::default();
+        true
+    } else {
+        false
+    }
+}
 
 /// The prompt row of the finished command block (if any) whose row range
 /// (`prompt_row..=end_row`) contains the absolute grid row `abs_row`. Pure row
@@ -845,5 +997,176 @@ mod tests {
         assert!(output_selection_points(6, 5, 0, 40).is_none());
         // Zero columns (no live grid) is never selectable.
         assert!(output_selection_points(3, 8, 0, 0).is_none());
+    }
+
+    #[test]
+    fn fold_caret_never_collides_with_column_zero() {
+        // Narrow/default padding (< cell_w) must move caret inline to the badge.
+        assert_eq!(
+            fold_caret_placement(0.0, 10.0),
+            FoldCaretPlacement::InlineWithBadge
+        );
+        assert_eq!(
+            fold_caret_placement(4.0, 10.0),
+            FoldCaretPlacement::InlineWithBadge
+        );
+        assert_eq!(
+            fold_caret_placement(9.9, 10.0),
+            FoldCaretPlacement::InlineWithBadge
+        );
+        // Fractional HiDPI padding just above cell_w must floor x so x + cell_w <= pad_left.floor().
+        assert_eq!(
+            fold_caret_placement(10.0, 10.0),
+            FoldCaretPlacement::LeftGutter { x: 0.0 }
+        );
+        assert_eq!(
+            fold_caret_placement(10.4, 10.0),
+            FoldCaretPlacement::LeftGutter { x: 0.0 }
+        );
+        assert_eq!(
+            fold_caret_placement(10.6, 10.0),
+            FoldCaretPlacement::LeftGutter { x: 0.0 }
+        );
+        assert_eq!(
+            fold_caret_placement(16.0, 10.0),
+            FoldCaretPlacement::LeftGutter { x: 6.0 }
+        );
+        // Degenerate zero cell width never places in gutter.
+        assert_eq!(
+            fold_caret_placement(16.0, 0.0),
+            FoldCaretPlacement::InlineWithBadge
+        );
+    }
+
+    #[test]
+    fn left_rail_and_caret_with_rail_never_overlap() {
+        assert_eq!(command_block_left_rail_span(0.0, 10.0), None);
+        assert_eq!(command_block_left_rail_span(0.9, 10.0), None);
+        assert_eq!(command_block_left_rail_span(10.0, 0.0), None);
+
+        let (rx, rw) = command_block_left_rail_span(1.5, 10.0).expect("narrow rail");
+        assert_eq!((rx, rw), (0.0, 1.0));
+
+        // Cards mode reserves rail width + 2 px gap so the caret never overlaps the rail.
+        let (rx, rw) = command_block_left_rail_span(16.0, 10.0).expect("cards rail");
+        assert_eq!((rx, rw), (13.5, 2.5));
+        assert_eq!(
+            fold_caret_placement_with_rail(16.0, 10.0, rw + 2.0),
+            FoldCaretPlacement::LeftGutter { x: 1.0 }
+        );
+        // When rail reservation leaves less than one cell, caret moves inline.
+        assert_eq!(
+            fold_caret_placement_with_rail(14.0, 10.0, rw + 2.0),
+            FoldCaretPlacement::InlineWithBadge
+        );
+    }
+
+    #[test]
+    fn badge_x_clamps_to_surface_without_crossing_pad_left() {
+        // Normal wide surface: right-aligned inside grid_w with half-cell inset.
+        let bx = command_block_badge_x(10.0, 800.0, 820.0, 60.0, 10.0);
+        assert_eq!(bx, 745.0);
+        assert!(bx >= 10.0 && bx + 60.0 <= 820.0);
+
+        // Surface narrower than pad_left + badge_w: never crosses left of pad_left.
+        let narrow = command_block_badge_x(12.0, 40.0, 50.0, 60.0, 10.0);
+        assert_eq!(narrow, 12.0);
+    }
+
+    #[test]
+    fn sync_fold_owner_resets_on_tab_pane_or_generation_change() {
+        let mut folds = FoldState::default();
+        let mut owner = (1, 0x1000, 0);
+        folds.toggle(5);
+
+        // Same owner: preserves folds.
+        assert!(!sync_fold_owner(&mut folds, &mut owner, (1, 0x1000, 0)));
+        assert!(folds.is_folded(5));
+
+        // Generation bump (e.g. primary-screen clear): resets folds.
+        assert!(sync_fold_owner(&mut folds, &mut owner, (1, 0x1000, 1)));
+        assert!(!folds.any());
+        assert_eq!(owner, (1, 0x1000, 1));
+
+        // Tab or pane switch: resets folds.
+        folds.toggle(9);
+        assert!(sync_fold_owner(&mut folds, &mut owner, (2, 0x2000, 1)));
+        assert!(!folds.any());
+        assert_eq!(owner, (2, 0x2000, 1));
+    }
+
+    #[test]
+    fn apply_command_blocks_reload_tracks_changes_and_clears_folds() {
+        let mut cfg = crate::config::parse_settings_str("")
+            .expect("defaults")
+            .config;
+        let mut folds = FoldState::default();
+
+        // Identical values are a no-op.
+        let cur_blocks = cfg.command_blocks;
+        let cur_badges = cfg.command_badges;
+        let cur_fold = cfg.command_fold;
+        assert!(!apply_command_blocks_reload(
+            &mut cfg, &mut folds, cur_blocks, cur_badges, cur_fold,
+        ));
+
+        // Enable badges, cards, and folding.
+        assert!(apply_command_blocks_reload(
+            &mut cfg,
+            &mut folds,
+            CommandBlocksMode::Cards,
+            true,
+            true,
+        ));
+        assert_eq!(cfg.command_blocks, CommandBlocksMode::Cards);
+        assert!(cfg.command_badges);
+        assert!(cfg.command_fold);
+
+        // Disabling command_fold returns true even when no block is currently folded.
+        assert!(apply_command_blocks_reload(
+            &mut cfg,
+            &mut folds,
+            CommandBlocksMode::Cards,
+            true,
+            false,
+        ));
+        assert!(!cfg.command_fold);
+
+        // Re-enable, fold a block, then disable via command_blocks = off -> clears folds.
+        assert!(apply_command_blocks_reload(
+            &mut cfg,
+            &mut folds,
+            CommandBlocksMode::Cards,
+            true,
+            true,
+        ));
+        folds.toggle(7);
+        assert!(folds.any());
+        assert!(apply_command_blocks_reload(
+            &mut cfg,
+            &mut folds,
+            CommandBlocksMode::Off,
+            true,
+            true,
+        ));
+        assert!(!folds.any());
+
+        // Fold again and disable command_fold -> clears folds.
+        assert!(apply_command_blocks_reload(
+            &mut cfg,
+            &mut folds,
+            CommandBlocksMode::Badges,
+            true,
+            true,
+        ));
+        folds.toggle(3);
+        assert!(apply_command_blocks_reload(
+            &mut cfg,
+            &mut folds,
+            CommandBlocksMode::Badges,
+            true,
+            false,
+        ));
+        assert!(!folds.any());
     }
 }

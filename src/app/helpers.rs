@@ -769,19 +769,18 @@ impl App {
             }
         }
 
-        // Command-finish notification + folding settings: plain flags/values,
-        // applied immediately (not a visual change, so no redraw needed).
+        // Command-finish notification + command-block chrome/folding settings.
         self.config.notify_command_finish = new_config.notify_command_finish;
         self.config.notify_command_threshold_ms = new_config.notify_command_threshold_ms;
-        if new_config.command_fold != self.config.command_fold {
-            self.config.command_fold = new_config.command_fold;
-            // If folding was just turned off, clear any active folds so the view
-            // reverts to fully-expanded output.
-            if !self.config.command_fold && self.fold_state.any() {
-                self.fold_state = command_blocks::FoldState::default();
-                self.dirty = true;
-                self.force_full_redraw = true;
-            }
+        if command_blocks::apply_command_blocks_reload(
+            &mut self.config,
+            &mut self.fold_state,
+            new_config.command_blocks,
+            new_config.command_badges,
+            new_config.command_fold,
+        ) {
+            self.dirty = true;
+            self.force_full_redraw = true;
         }
     }
 }

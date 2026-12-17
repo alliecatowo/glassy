@@ -856,6 +856,10 @@ pub struct PromptTracker {
     /// `end_row` / `exit_code` / timing are filled in as `C` / `D` arrive. Bounded
     /// at [`MAX_COMMAND_BLOCKS`]; the oldest is evicted past the cap.
     pub blocks: std::collections::VecDeque<CommandBlock>,
+    /// Monotonic generation bumped whenever [`Self::clear`] drops recorded
+    /// prompts/blocks (e.g. on primary-screen `CSI 2J`/`3J` or `ESC c`) so UI
+    /// fold state resets cleanly in lockstep.
+    pub generation: u64,
 }
 
 impl PromptTracker {
@@ -950,6 +954,18 @@ impl PromptTracker {
             b.end_row = Some(row);
             b.ended_at = Some(at);
             b.exit_code = exit;
+        }
+    }
+
+    /// Clear all recorded prompt rows and command blocks (called on primary-
+    /// screen full erase `CSI 2J`/`3J` or terminal reset `ESC c`) and bump
+    /// `generation` so UI fold state resets cleanly without leaving ghost
+    /// badges or folds.
+    pub fn clear(&mut self) {
+        if !self.rows.is_empty() || !self.blocks.is_empty() {
+            self.rows.clear();
+            self.blocks.clear();
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -1807,6 +1823,35 @@ mod tests {
         t.begin_block(4); // next prompt
         assert_eq!(t.blocks.len(), 2);
         assert!(!t.blocks[1].is_finished());
+    }
+
+    #[test]
+    fn prompt_tracker_clear_bumps_generation_only_when_non_empty() {
+        let mut t = PromptTracker::new();
+        assert_eq!(t.generation, 0);
+
+        // Clearing an already-empty tracker must be a no-op.
+        t.clear();
+        assert_eq!(t.generation, 0);
+
+        // Clearing recorded prompts and blocks wipes both and bumps generation.
+        t.begin_block(2);
+        t.command_started(3, Instant::now());
+        t.command_finished(6, Some(0), Instant::now());
+        t.clear();
+        assert!(t.rows.is_empty());
+        assert!(t.blocks.is_empty());
+        assert_eq!(t.generation, 1);
+
+        // Repeated clear after already emptied does not bump generation again.
+        t.clear();
+        assert_eq!(t.generation, 1);
+
+        // Rows-only state also clears and bumps generation.
+        t.push(10);
+        t.clear();
+        assert!(t.rows.is_empty());
+        assert_eq!(t.generation, 2);
     }
 
     // ---- merge_word_separators tests -----------------------------------------
