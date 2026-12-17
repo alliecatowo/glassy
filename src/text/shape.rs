@@ -1396,10 +1396,10 @@ fn render_coretext(cluster: &str, render_px: f32) -> Option<RasterizedGlyph> {
     let stride = w * 4;
     let mut ctx = CGContext::create_bitmap_context(None, w, h, 8, stride, &rgb, bitmap_info);
 
-    // Flip CTM so the backing buffer ends up top-left (row 0 = top), matching the
-    // atlas/RasterizedGlyph convention (CoreGraphics origin is otherwise bottom-left).
-    ctx.translate(0.0, h as f64);
-    ctx.scale(1.0, -1.0);
+    // CGBitmapContext backing-store memory is already top-down (row 0 = top
+    // scanline), and CTLine::draw renders glyphs upright into Quartz's native
+    // Y-up user space (`set_text_position(-bounds.origin.x, -bounds.origin.y)`
+    // + `top = (bounds.origin.y + h as f64).round()`), so no CTM flip is wanted.
     ctx.set_should_antialias(true);
     // Fill text white so a monochrome glyph's coverage lands in the alpha channel
     // (premultiplied white → R=G=B=A=coverage). Color glyphs ignore the fill.
@@ -1526,5 +1526,396 @@ mod tofu_tests {
     fn synthesize_tofu_glyph_handles_tiny_font_size_without_panic() {
         let g = synthesize_tofu_glyph(0.0);
         assert!(g.width >= 2 && g.height >= 2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn glyph_alpha_at(g: &RasterizedGlyph, x: usize, y: usize) -> u8 {
+        let idx = y * g.width as usize + x;
+        if g.is_color {
+            g.data[idx * 4 + 3]
+        } else {
+            g.data[idx]
+        }
+    }
+
+    /// Normalized vertical alpha centroid in `[0.0, 1.0]` (`0.0` = top edge,
+    /// `1.0` = bottom edge): `Σ((y + 0.5) * alpha) / (h * Σ(alpha))`.
+    fn alpha_vertical_centroid(g: &RasterizedGlyph) -> f32 {
+        let w = g.width as usize;
+        let h = g.height as usize;
+        assert!(w > 0 && h > 0, "glyph must have non-zero dimensions");
+        let mut weighted = 0.0f64;
+        let mut total = 0.0f64;
+        for y in 0..h {
+            let cy = y as f64 + 0.5;
+            for x in 0..w {
+                let a = glyph_alpha_at(g, x, y) as f64;
+                weighted += cy * a;
+                total += a;
+            }
+        }
+        assert!(total > 0.0, "glyph must have non-zero ink");
+        (weighted / (h as f64 * total)) as f32
+    }
+
+    /// Symmetric top-half vs bottom-half alpha sums (skipping the exact midline
+    /// row when `height` is odd so neither half is biased by an extra row).
+    fn alpha_half_sums(g: &RasterizedGlyph) -> (f64, f64) {
+        let w = g.width as usize;
+        let h = g.height as usize;
+        let top_end = h / 2;
+        let bot_start = h.div_ceil(2);
+        let mut top = 0.0f64;
+        let mut bot = 0.0f64;
+        for y in 0..top_end {
+            for x in 0..w {
+                top += glyph_alpha_at(g, x, y) as f64;
+            }
+        }
+        for y in bot_start..h {
+            for x in 0..w {
+                bot += glyph_alpha_at(g, x, y) as f64;
+            }
+        }
+        (top, bot)
+    }
+
+    /// Symmetric four-quadrant alpha sums `(top-left, top-right, bottom-left,
+    /// bottom-right)`, skipping exact midline rows/columns on odd dimensions.
+    #[cfg(target_os = "macos")]
+    fn alpha_quadrant_sums(g: &RasterizedGlyph) -> (f64, f64, f64, f64) {
+        let w = g.width as usize;
+        let h = g.height as usize;
+        let x_left_end = w / 2;
+        let x_right_start = w.div_ceil(2);
+        let y_top_end = h / 2;
+        let y_bot_start = h.div_ceil(2);
+        let mut tl = 0.0f64;
+        let mut tr = 0.0f64;
+        let mut bl = 0.0f64;
+        let mut br = 0.0f64;
+        for y in 0..h {
+            let is_top = y < y_top_end;
+            let is_bot = y >= y_bot_start;
+            if !is_top && !is_bot {
+                continue;
+            }
+            for x in 0..w {
+                let a = glyph_alpha_at(g, x, y) as f64;
+                if x < x_left_end {
+                    if is_top {
+                        tl += a;
+                    } else {
+                        bl += a;
+                    }
+                } else if x >= x_right_start {
+                    if is_top {
+                        tr += a;
+                    } else {
+                        br += a;
+                    }
+                }
+            }
+        }
+        (tl, tr, bl, br)
+    }
+
+    /// Hermetic system-font-only `Text` builder for orientation tests: loads
+    /// directly from explicit OS system font paths without touching `$HOME`,
+    /// `~/Library/Fonts`, font caches, `fc-match`, or environment variables.
+    fn load_system_test_text(font_px: f32) -> Option<Text> {
+        let mut db = fontdb::Database::new();
+
+        #[cfg(target_os = "macos")]
+        {
+            db.load_font_file(std::path::Path::new("/System/Library/Fonts/Menlo.ttc"))
+                .ok()?;
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            const SYSTEM_MONO_PATHS: &[&str] = &[
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+                "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+                "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+            ];
+            let primary = SYSTEM_MONO_PATHS
+                .iter()
+                .copied()
+                .map(std::path::Path::new)
+                .find(|p| p.is_file())?;
+            db.load_font_file(primary).ok()?;
+        }
+
+        let family_name = db
+            .faces()
+            .next()
+            .and_then(|f| f.families.first().map(|(n, _)| n.clone()))?;
+        db.set_monospace_family(family_name.clone());
+
+        #[cfg(target_os = "macos")]
+        {
+            for path in [
+                "/System/Library/Fonts/Apple Color Emoji.ttc",
+                "/System/Library/Fonts/Apple Symbols.ttf",
+                "/System/Library/Fonts/Symbol.ttf",
+            ] {
+                let _ = db.load_font_file(std::path::Path::new(path));
+            }
+        }
+
+        let emoji_family = db
+            .faces()
+            .find(|f| {
+                f.families
+                    .iter()
+                    .any(|(name, _)| name.to_lowercase().contains("emoji"))
+            })
+            .and_then(|f| f.families.first().map(|(n, _)| n.clone()));
+
+        let font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let line_height = (font_px * 1.30).round();
+        let metrics = Metrics::new(font_px, line_height);
+
+        Some(Text {
+            font_system,
+            swash_cache: SwashCache::new(),
+            buffer: Buffer::new_empty(metrics),
+            family: FamilyOwned::Named(family_name),
+            font_features: FontFeatures::new(),
+            emoji_family,
+            font_px,
+            emoji_px: emoji_raster_px(line_height),
+            bold_family: None,
+            italic_family: None,
+            bold_italic_family: None,
+            symbol_map: Vec::new(),
+            variation_weight: None,
+            variation_stretch: None,
+        })
+    }
+
+    #[test]
+    fn swash_ascii_and_latin_glyphs_are_upright() {
+        #[cfg(target_os = "macos")]
+        let mut text = load_system_test_text(24.0)
+            .expect("macOS system font /System/Library/Fonts/Menlo.ttc must load");
+        #[cfg(not(target_os = "macos"))]
+        let Some(mut text) = load_system_test_text(24.0) else {
+            return;
+        };
+
+        let g_t = text.rasterize('T', false, false);
+        assert_eq!(g_t.len(), 1);
+        assert!(!g_t[0].is_color);
+        let cy_t = alpha_vertical_centroid(&g_t[0]);
+        let (top_t, bot_t) = alpha_half_sums(&g_t[0]);
+        assert!(
+            cy_t < 0.45 && top_t > bot_t,
+            "'T' must be top-heavy (cy={cy_t:.3}, top={top_t:.1}, bot={bot_t:.1})"
+        );
+
+        let g_l = text.rasterize('L', false, false);
+        assert_eq!(g_l.len(), 1);
+        assert!(!g_l[0].is_color);
+        let cy_l = alpha_vertical_centroid(&g_l[0]);
+        let (top_l, bot_l) = alpha_half_sums(&g_l[0]);
+        assert!(
+            cy_l > 0.55 && bot_l > top_l,
+            "'L' must be bottom-heavy (cy={cy_l:.3}, top={top_l:.1}, bot={bot_l:.1})"
+        );
+
+        let g_a = text.rasterize('A', false, false);
+        assert_eq!(g_a.len(), 1);
+        assert!(!g_a[0].is_color);
+        let cy_a = alpha_vertical_centroid(&g_a[0]);
+        assert!(cy_a > 0.51, "'A' must be bottom-heavy (cy={cy_a:.3})");
+
+        let g_e_acute = text.rasterize('é', false, false);
+        assert_eq!(g_e_acute.len(), 1);
+        assert!(!g_e_acute[0].is_color);
+        let cy_e = alpha_vertical_centroid(&g_e_acute[0]);
+        assert!(cy_e > 0.53, "'é' must be bottom-heavy (cy={cy_e:.3})");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn coretext_matches_swash_vertical_orientation_for_ascii() {
+        let mut text = load_system_test_text(24.0)
+            .expect("macOS system font /System/Library/Fonts/Menlo.ttc must load");
+
+        let swash_t = text.rasterize('T', false, false);
+        assert_eq!(swash_t.len(), 1);
+        assert!(!swash_t[0].is_color);
+        let ct_t = render_coretext("T", 24.0).expect("CoreText must rasterize 'T'");
+        assert!(!ct_t.is_color);
+        let cy_swash_t = alpha_vertical_centroid(&swash_t[0]);
+        let cy_ct_t = alpha_vertical_centroid(&ct_t);
+        assert!(
+            cy_swash_t < 0.45,
+            "swash 'T' must be top-heavy (cy={cy_swash_t:.3})"
+        );
+        assert!(
+            cy_ct_t < 0.45,
+            "CoreText 'T' must be top-heavy (cy={cy_ct_t:.3})"
+        );
+
+        let swash_l = text.rasterize('L', false, false);
+        assert_eq!(swash_l.len(), 1);
+        assert!(!swash_l[0].is_color);
+        let ct_l = render_coretext("L", 24.0).expect("CoreText must rasterize 'L'");
+        assert!(!ct_l.is_color);
+        let cy_swash_l = alpha_vertical_centroid(&swash_l[0]);
+        let cy_ct_l = alpha_vertical_centroid(&ct_l);
+        assert!(
+            cy_swash_l > 0.55,
+            "swash 'L' must be bottom-heavy (cy={cy_swash_l:.3})"
+        );
+        assert!(
+            cy_ct_l > 0.55,
+            "CoreText 'L' must be bottom-heavy (cy={cy_ct_l:.3})"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cjk_fallback_glyphs_are_upright() {
+        // Deliberately excludes CJK faces from fontdb (matching production
+        // `load_fallback_fonts_macos`) so these route through `render_coretext`.
+        let mut text = load_system_test_text(24.0)
+            .expect("macOS system font /System/Library/Fonts/Menlo.ttc must load");
+
+        let mut cy_down = None;
+        for ch in ['\u{4E0B}', '\u{3012}', '\u{30C6}'] {
+            // 下, 〒, テ — all strongly top-heavy
+            let glyphs = text.rasterize(ch, false, false);
+            assert!(
+                !glyphs.is_empty(),
+                "CJK fallback glyph {ch:?} must produce non-empty output"
+            );
+            let g = &glyphs[0];
+            assert!(!g.is_color, "CJK fallback glyph {ch:?} must be a mask");
+            let cy = alpha_vertical_centroid(g);
+            let (top_alpha, bot_alpha) = alpha_half_sums(g);
+            assert!(
+                cy < 0.45 && top_alpha > bot_alpha,
+                "{ch:?} must be upright and top-heavy (cy={cy:.3}, top={top_alpha:.1}, bot={bot_alpha:.1})"
+            );
+            if ch == '\u{4E0B}' {
+                cy_down = Some(cy);
+            }
+        }
+
+        // 上 — strongly bottom-heavy
+        let up_glyphs = text.rasterize('\u{4E0A}', false, false);
+        assert!(
+            !up_glyphs.is_empty(),
+            "CJK fallback glyph '上' must produce non-empty output"
+        );
+        let g_up = &up_glyphs[0];
+        assert!(!g_up.is_color, "CJK fallback glyph '上' must be a mask");
+        let cy_up = alpha_vertical_centroid(g_up);
+        assert!(
+            cy_up > 0.55,
+            "'上' must be upright and bottom-heavy (cy={cy_up:.3})"
+        );
+
+        let cy_down = cy_down.expect("下 centroid recorded");
+        assert!(
+            cy_down + 0.15 < cy_up,
+            "'下' (cy={cy_down:.3}) must be significantly higher than '上' (cy={cy_up:.3})"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_zwj_technologist_and_single_color_emoji_are_upright() {
+        let mut text = load_system_test_text(32.0).expect("macOS system fonts must load");
+
+        // 👨‍💻 ZWJ cluster via CoreText.
+        let tech = text.rasterize_cluster("\u{1F468}\u{200D}\u{1F4BB}", false, false);
+        assert_eq!(tech.len(), 1, "👨‍💻 ZWJ cluster must resolve to 1 glyph");
+        let g = &tech[0];
+        assert!(g.is_color, "👨‍💻 must rasterize as color emoji");
+        let aspect = g.width as f32 / g.height as f32;
+        assert!(
+            aspect <= 1.35,
+            "👨‍💻 must be a single combined glyph, not side-by-side components (aspect={aspect:.2})"
+        );
+        let cy = alpha_vertical_centroid(g);
+        assert!(cy > 0.54, "👨‍💻 must be bottom-heavy (cy={cy:.3})");
+        let (top_alpha, bot_alpha) = alpha_half_sums(g);
+        assert!(
+            bot_alpha > top_alpha * 1.25,
+            "👨‍💻 bottom half must carry >1.25x top-half alpha (top={top_alpha:.1}, bot={bot_alpha:.1})"
+        );
+
+        // Warm head on top vs cool laptop/shirt on bottom: R/B ratio must be
+        // substantially higher in the top half than the bottom half.
+        let w = g.width as usize;
+        let h = g.height as usize;
+        let top_end = h / 2;
+        let bot_start = h.div_ceil(2);
+        let (mut top_r, mut top_b, mut bot_r, mut bot_b) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let r = g.data[i] as f64;
+                let b = g.data[i + 2] as f64;
+                let a = g.data[i + 3] as f64 / 255.0;
+                if y < top_end {
+                    top_r += r * a;
+                    top_b += b * a;
+                } else if y >= bot_start {
+                    bot_r += r * a;
+                    bot_b += b * a;
+                }
+            }
+        }
+        assert!(
+            top_b > 0.0 && bot_b > 0.0,
+            "expected non-zero blue channel in both halves of 👨‍💻"
+        );
+        let top_rb = top_r / top_b;
+        let bot_rb = bot_r / bot_b;
+        assert!(
+            top_rb > bot_rb * 1.5,
+            "👨‍💻 warm head must be on top and cool shirt/laptop on bottom (top R/B={top_rb:.2}, bot R/B={bot_rb:.2})"
+        );
+
+        // Single-codepoint color emoji via swash SBIX (Apple Color Emoji.ttc).
+        let up_tri = text.rasterize('\u{1F53A}', false, false); // 🔺
+        assert_eq!(up_tri.len(), 1);
+        assert!(up_tri[0].is_color, "🔺 must render as color emoji");
+        let cy_up_tri = alpha_vertical_centroid(&up_tri[0]);
+        assert!(
+            cy_up_tri > 0.54,
+            "🔺 must be bottom-heavy (cy={cy_up_tri:.3})"
+        );
+
+        let dn_tri = text.rasterize('\u{1F53B}', false, false); // 🔻
+        assert_eq!(dn_tri.len(), 1);
+        assert!(dn_tri[0].is_color, "🔻 must render as color emoji");
+        let cy_dn_tri = alpha_vertical_centroid(&dn_tri[0]);
+        assert!(cy_dn_tri < 0.46, "🔻 must be top-heavy (cy={cy_dn_tri:.3})");
+
+        // 🚀 and 🌈 both lie along the BL→TR anti-diagonal.
+        for ch in ['\u{1F680}', '\u{1F308}'] {
+            let glyphs = text.rasterize(ch, false, false);
+            assert_eq!(glyphs.len(), 1, "{ch:?} must produce 1 glyph");
+            assert!(glyphs[0].is_color, "{ch:?} must render as color emoji");
+            let (tl, tr, bl, br) = alpha_quadrant_sums(&glyphs[0]);
+            assert!(
+                (tr + bl) > (tl + br) * 1.5,
+                "{ch:?} must be anti-diagonal BL→TR (TR+BL={:.1}, TL+BR={:.1})",
+                tr + bl,
+                tl + br
+            );
+        }
     }
 }
