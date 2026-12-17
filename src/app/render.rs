@@ -173,49 +173,58 @@ impl App {
         // Command-block badges + fold ranges (OSC 133/633 shell integration),
         // plus the opt-in card chrome bands (`command_blocks = cards`). Built
         // here under the `&self` borrow so the renderer gets plain owned data.
-        // Empty (and cheap) when no blocks exist or the relevant feature is
-        // disabled; the chrome bands are independent of `command_badges` (a
-        // user can want the card look without the exit-status chip).
-        let want_cards = self.config.command_blocks == CommandBlocksMode::Cards;
-        let (cmd_badges, cmd_fold_ranges, cmd_chrome_bands) =
-            if self.config.command_badges || want_cards {
-                self.pty
-                    .as_ref()
-                    .and_then(|p| {
-                        let disp = p.term.lock().grid().display_offset() as i32;
-                        p.prompts.lock().ok().map(|g| {
-                            let badges = if self.config.command_badges {
-                                command_blocks::build_badges(
-                                    &g.blocks,
-                                    &self.fold_state,
-                                    disp,
-                                    self.rows,
-                                )
-                            } else {
-                                Vec::new()
-                            };
-                            let folds = if self.config.command_badges {
-                                command_blocks::build_fold_ranges(
-                                    &g.blocks,
-                                    &self.fold_state,
-                                    disp,
-                                    self.rows,
-                                )
-                            } else {
-                                Vec::new()
-                            };
-                            let bands = if want_cards {
-                                command_blocks::build_chrome_bands(&g.blocks, disp, self.rows)
-                            } else {
-                                Vec::new()
-                            };
-                            (badges, folds, bands)
-                        })
-                    })
-                    .unwrap_or_default()
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
+        // Suppressed unconditionally on the alternate screen and when
+        // `command_blocks = off` (master switch).
+        let (cmd_badges, cmd_fold_ranges, cmd_chrome_bands) = self
+            .pty
+            .as_ref()
+            .and_then(|p| {
+                let (disp, alt) = {
+                    let t = p.term.lock();
+                    (
+                        t.grid().display_offset() as i32,
+                        t.mode().contains(TermMode::ALT_SCREEN),
+                    )
+                };
+                let (show_badges, show_folds, show_cards) = command_blocks::chrome_enabled(
+                    self.config.command_blocks,
+                    self.config.command_badges,
+                    self.config.command_fold,
+                    alt,
+                );
+                if !show_badges && !show_folds && !show_cards {
+                    return None;
+                }
+                p.prompts.lock().ok().map(|g| {
+                    let mut badges = if show_badges {
+                        command_blocks::build_badges(&g.blocks, &self.fold_state, disp, self.rows)
+                    } else {
+                        Vec::new()
+                    };
+                    if !show_folds {
+                        for b in &mut badges {
+                            b.foldable = false;
+                        }
+                    }
+                    let folds = if show_folds {
+                        command_blocks::build_fold_ranges(
+                            &g.blocks,
+                            &self.fold_state,
+                            disp,
+                            self.rows,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let bands = if show_cards {
+                        command_blocks::build_chrome_bands(&g.blocks, disp, self.rows)
+                    } else {
+                        Vec::new()
+                    };
+                    (badges, folds, bands)
+                })
+            })
+            .unwrap_or_default();
 
         // Minimap snapshot: the strip rect (computed under `&self` before the
         // renderer borrow) plus the data to position the viewport indicator.
@@ -399,6 +408,14 @@ impl App {
         let rows = self.rows;
         let mut dirty = vec![false; rows];
         let mut full = self.force_full_redraw;
+        // Entering or leaving the alternate screen swaps the entire grid;
+        // partial damage can leave stale rows behind, so force one full rebuild
+        // on the transition.
+        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+        if alt_screen != self.was_alt_screen {
+            full = true;
+        }
+        self.was_alt_screen = alt_screen;
         match term.damage() {
             alacritty_terminal::term::TermDamage::Full => full = true,
             alacritty_terminal::term::TermDamage::Partial(it) => {
@@ -409,7 +426,13 @@ impl App {
                 }
             }
         }
-        term.reset_damage();
+        // While a synchronized-output bracket (`?2026h…?2026l`) is open, read
+        // damage without resetting it so a mid-bracket render (cursor blink,
+        // focus change, cursor trail) cannot consume and lose rows of the
+        // atomic update before `?2026l` arrives.
+        if !pty.sync_active.load(std::sync::atomic::Ordering::Acquire) {
+            term.reset_damage();
+        }
 
         // The child's requested cursor style (shape is also mirrored in
         // `content.cursor.shape`); `blinking` decides whether the blink timer runs.
@@ -1367,11 +1390,28 @@ impl App {
         // we built may not have reached the GPU, so re-arm a full rebuild and ask
         // for another frame — otherwise that content stays missing until the next
         // resize. (Root cause of the "blank until you resize" reports.)
-        if let Err(err) = renderer.render() {
-            log::debug!("frame dropped, forcing full repaint next frame: {err:?}");
-            self.force_full_redraw = true;
-            if let Some(w) = &self.window {
-                w.request_redraw();
+        match renderer.render() {
+            Ok(()) => {
+                self.consecutive_surface_errors = 0;
+            }
+            Err(SurfaceError::DeviceLost) => {
+                log::error!("GPU device lost; skipping further redraw retries");
+            }
+            Err(err) => {
+                self.consecutive_surface_errors = self.consecutive_surface_errors.saturating_add(1);
+                self.force_full_redraw = true;
+                if self.consecutive_surface_errors <= 3 {
+                    log::debug!("frame dropped, forcing full repaint next frame: {err:?}");
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                } else {
+                    log::warn!(
+                        "surface error persisted across {} consecutive frames ({err:?}); \
+                         pausing automatic redraw retries until next resize/event",
+                        self.consecutive_surface_errors
+                    );
+                }
             }
         }
 

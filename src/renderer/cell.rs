@@ -32,12 +32,27 @@ impl Renderer {
         }
         self.config.width = width;
         self.config.height = height;
+        self.reconfigure();
+    }
+
+    /// Unconditionally reconfigure the wgpu surface with the current stored
+    /// size. Used to self-heal `Lost` / `Outdated` swapchains where `resize()`
+    /// would early-return because `(width, height)` is unchanged.
+    pub fn reconfigure(&mut self) {
+        if self.config.width == 0 || self.config.height == 0 {
+            return;
+        }
         self.surface.configure(&self.device, &self.config);
         self.queue.write_buffer(
             &self.uniform_buffer,
             0,
             bytemuck::bytes_of(&Uniform {
-                screen: [width as f32, height as f32, 0.0, 0.0],
+                screen: [
+                    self.config.width as f32,
+                    self.config.height as f32,
+                    0.0,
+                    0.0,
+                ],
             }),
         );
         // Keep the CRT offscreen target sized to the surface (no-op when off).
@@ -563,13 +578,13 @@ impl Renderer {
 
         let cell_w = self.metrics.width;
         let cell_h = self.metrics.height;
-        let pad = self.pad;
-        let pad_l = self.pad_left.unwrap_or(pad);
+        let pad_l = self.pad_left();
+        let pad_t = self.pad_top();
         // Grid origin of this cell, offset by the window padding (inset) and the
         // GUI tab-bar inset (`grid_origin_y`, zero in the multi-pane path where
         // each pane carries its own pixel origin).
         let origin_x = col as f32 * cell_w + pad_l + self.grid_origin_x;
-        let origin_y = row as f32 * cell_h + pad + self.grid_origin_y;
+        let origin_y = row as f32 * cell_h + pad_t + self.grid_origin_y;
 
         // A double-width (CJK / wide-emoji) cell occupies two columns: its advance
         // box spans `2 * cell_w`. The grid skips the trailing spacer cell, so we
@@ -714,7 +729,8 @@ impl Renderer {
 
         let cell_w = self.metrics.width;
         let cell_h = self.metrics.height;
-        let pad = self.pad;
+        let pad_l = self.pad_left();
+        let pad_t = self.pad_top();
 
         // Snapshot the per-cell atlas entries so we can release the borrow before
         // the mutable push loop below. Runs are short (typically 2-8 cells) so the
@@ -729,8 +745,8 @@ impl Renderer {
 
         for i in 0..run_len {
             let cell = &cells[i];
-            let origin_x = cell.col as f32 * cell_w + pad + self.grid_origin_x;
-            let origin_y = row as f32 * cell_h + pad + self.grid_origin_y;
+            let origin_x = cell.col as f32 * cell_w + pad_l + self.grid_origin_x;
+            let origin_y = row as f32 * cell_h + pad_t + self.grid_origin_y;
             let box_w = if cell.wide { cell_w * 2.0 } else { cell_w };
 
             // Push the cell background.

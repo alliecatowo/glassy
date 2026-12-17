@@ -30,7 +30,15 @@ use crate::gui;
 use crate::input::{KittyFlags, ModifyOtherKeys, MouseReport, encode_key_parts, encode_mouse};
 use crate::pane;
 use crate::pty::{Pty, UserEvent};
-use crate::renderer::{CursorOverlay, Decorations, LigatureCell, Renderer, UnderlineStyle};
+use crate::renderer::{
+    CursorOverlay, Decorations, LigatureCell, Renderer, SurfaceError, UnderlineStyle,
+};
+
+pub use command_blocks::chrome_enabled as command_blocks_chrome_enabled;
+pub use helpers::build_grapheme;
+pub use input::selection_to_html;
+pub use keys::chord_from_event;
+pub use selection::{PlainLink, scan_plain_links};
 
 mod chrome;
 mod command_blocks;
@@ -563,8 +571,9 @@ pub enum TabBarMode {
 /// `app::command_blocks::build_chrome_bands`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum CommandBlocksMode {
-    /// No card chrome. Reserved for a future "hide command-block affordances
-    /// entirely" master switch; today identical to `Badges`.
+    /// Suppress all command-block chrome (badges, fold carets/ranges, card
+    /// bands, and gutter click-to-select) regardless of `command_badges` /
+    /// `command_fold`.
     Off,
     /// Today's default appearance: the exit-status badge + fold caret (each
     /// still independently gated by `command_badges`/`command_fold`), no card.
@@ -940,6 +949,16 @@ pub struct App {
     /// prior frame's state lets that transition frame force one last full
     /// redraw too.
     was_shaking: bool,
+    /// Whether the active pane was on the alternate screen last frame. Entering
+    /// or leaving the alternate screen swaps the entire grid; latching the prior
+    /// state lets `render()` force one full rebuild on the transition so no
+    /// stale rows linger.
+    was_alt_screen: bool,
+    /// Consecutive transient surface acquisition errors (`Outdated`/`Timeout`/
+    /// `Validation`) without a successful frame present. Capped so a
+    /// persistently broken display/surface cannot spin `request_redraw()` at
+    /// 100% CPU; resets to `0` on the next successful frame or external event.
+    consecutive_surface_errors: u8,
 
     // --- Real-GUI chrome layer (immediate-mode; see src/gui.rs). ---
     /// The widget currently latched by a left-button press, carried across frames

@@ -100,6 +100,8 @@ impl App {
             prev_display_offset: 0,
             prev_has_selection: false,
             was_shaking: false,
+            was_alt_screen: false,
+            consecutive_surface_errors: 0,
             gui_pressed: None,
             gui_focused: None,
             gui_anims: std::collections::HashMap::new(),
@@ -186,7 +188,7 @@ impl App {
     /// Compute grid dimensions for a physical surface size and the cell metrics.
     /// The renderer insets the grid by `pad` px on all four sides, so the usable
     /// area is reduced by `2 * pad` in each dimension.
-    pub(crate) fn grid_for(
+    pub fn grid_for(
         size: PhysicalSize<u32>,
         cell_w: f32,
         cell_h: f32,

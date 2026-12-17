@@ -276,12 +276,14 @@ impl Renderer {
     /// acquisition / self-heal handling.
     #[allow(dead_code)]
     pub fn render_multi(&mut self) -> RenderResult {
+        if self.device_lost() {
+            return Err(SurfaceError::DeviceLost);
+        }
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                let (w, h) = (self.config.width, self.config.height);
-                self.resize(w, h);
+                self.reconfigure();
                 return Err(SurfaceError::Outdated);
             }
             wgpu::CurrentSurfaceTexture::Timeout => return Err(SurfaceError::Timeout),

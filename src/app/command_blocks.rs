@@ -33,6 +33,28 @@
 use super::*;
 use crate::pty::CommandBlock;
 
+/// Decide which command-block visual layers should be rendered this frame:
+/// `(show_badges, show_folds, show_cards)`.
+///
+/// Suppressed unconditionally while the alternate screen is active (never bleed
+/// command-block chrome over vim/less/claude) or when `command_blocks = off`
+/// (true master off switch).
+pub fn chrome_enabled(
+    mode: CommandBlocksMode,
+    command_badges: bool,
+    command_fold: bool,
+    alt_screen: bool,
+) -> (bool, bool, bool) {
+    if alt_screen || mode == CommandBlocksMode::Off {
+        return (false, false, false);
+    }
+    (
+        command_badges,
+        command_fold,
+        mode == CommandBlocksMode::Cards,
+    )
+}
+
 /// Set of folded command blocks for one session, keyed by the block's prompt
 /// row (a stable-enough identity within a session's scrollback lifetime).
 #[derive(Default)]
@@ -285,19 +307,31 @@ impl App {
     /// the click landed inside the grid proper (not the margin), or no
     /// finished block's row range covers the clicked row.
     pub(crate) fn command_block_gutter_click_at(&self, x: f64, y: f64) -> Option<i32> {
-        if !self.config.command_badges {
+        let alt = self.term_mode().contains(TermMode::ALT_SCREEN);
+        let (show_badges, show_folds, show_cards) = chrome_enabled(
+            self.config.command_blocks,
+            self.config.command_badges,
+            self.config.command_fold,
+            alt,
+        );
+        if !show_badges && !show_folds && !show_cards {
             return None;
         }
         let renderer = self.renderer.as_ref()?;
-        let pad = renderer.pad() as f64;
+        let pad_l = renderer.pad_left() as f64;
         let ox = self
             .focused_pane_rect()
-            .map(|r| r.x as f64 + pad)
-            .unwrap_or(pad);
+            .map(|r| r.x as f64 + renderer.pad() as f64)
+            .unwrap_or(pad_l);
         // Only the padding strip immediately left of column 0 is the
         // affordance; a click inside the grid falls through to normal text
         // selection (handled by the caller).
-        if x < ox - pad || x >= ox {
+        let strip_w = if self.focused_pane_rect().is_some() {
+            renderer.pad() as f64
+        } else {
+            pad_l
+        };
+        if x < ox - strip_w || x >= ox {
             return None;
         }
         let (_, row) = self.px_to_cell(x, y);
@@ -425,7 +459,14 @@ impl App {
     /// finished, foldable block in view, or when output folding is disabled via
     /// the `command_fold` config key.
     pub(crate) fn toggle_command_fold(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.config.command_fold {
+        let alt = self.term_mode().contains(TermMode::ALT_SCREEN);
+        let (_, show_folds, _) = chrome_enabled(
+            self.config.command_blocks,
+            self.config.command_badges,
+            self.config.command_fold,
+            alt,
+        );
+        if !show_folds {
             return;
         }
         if let Some(prompt_row) = self.foldable_block_at_view() {

@@ -10,6 +10,7 @@
 # Environment overrides:
 #   INSTALL_DIR   — absolute path for the binary (default: auto-detect)
 #   GLASSY_TAG    — specific release tag, e.g. v0.2.0 (default: latest)
+#   GLASSY_DOWNLOAD_BASE_URL — override release download directory URL (e.g. mirror or local file:// fixture)
 #   NO_MODIFY_PATH=1 — skip the PATH export hint
 #   GLASSY_INSECURE=1 — allow installing when the SHA-256 cannot be verified
 #                       (missing SHA256SUMS / entry / hashing tool). Not recommended.
@@ -71,10 +72,11 @@ detect_target() {
 verify_sha256() {
     local file="$1" expected="$2"
     local actual
+    expected="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
     if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$file" | awk '{print $1}')"
+        actual="$(sha256sum "$file" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
     elif command -v shasum >/dev/null 2>&1; then
-        actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+        actual="$(shasum -a 256 "$file" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
     else
         unverified "sha256sum / shasum not found, cannot verify the download"
         return 0
@@ -128,7 +130,8 @@ main() {
     fi
     info "Installing glassy $tag"
 
-    local base_url="https://github.com/$REPO/releases/download/$tag"
+    local base_url="${GLASSY_DOWNLOAD_BASE_URL:-https://github.com/$REPO/releases/download/$tag}"
+    base_url="${base_url%/}"
     local asset="${BINARY_NAME}-${target}"
     local sums_url="${base_url}/SHA256SUMS"
     local bin_url="${base_url}/${asset}"
@@ -146,7 +149,15 @@ main() {
     info "Downloading SHA256SUMS…"
     if curl -fsSL -o "$tmpdir/SHA256SUMS" "$sums_url" 2>/dev/null; then
         local expected
-        expected="$(grep " ${asset}$" "$tmpdir/SHA256SUMS" | awk '{print $1}')"
+        # Match the exact asset filename (tolerate binary-mode '*' prefix in GNU
+        # sha256sum output and CRLF line endings) without failing under
+        # `set -euo pipefail` when absent.
+        expected="$(awk -v asset="$asset" '{
+            sub(/\r$/, "");
+            file = $2;
+            sub(/^\*/, "", file);
+            if (file == asset) { print $1; exit }
+        }' "$tmpdir/SHA256SUMS")"
         if [ -n "$expected" ]; then
             info "Verifying checksum…"
             verify_sha256 "$tmpdir/$asset" "$expected"
@@ -171,7 +182,7 @@ main() {
 
     # PATH hint.
     if [ -z "${NO_MODIFY_PATH:-}" ]; then
-        if ! printf '%s' ":${PATH}:" | grep -q ":${install_dir}:"; then
+        if ! printf '%s' ":${PATH}:" | grep -Fq ":${install_dir}:"; then
             printf '\n\033[1;33mnote:\033[0m %s is not on your PATH.\n' "$install_dir"
             printf '      Add it with:\n\n'
             printf '        export PATH="%s:$PATH"\n\n' "$install_dir"

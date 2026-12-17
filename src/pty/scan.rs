@@ -32,7 +32,11 @@ pub fn scan_modify_other_keys(bytes: &[u8]) -> Option<ModifyOtherKeys> {
             while j < bytes.len() {
                 let b = bytes[j];
                 if b.is_ascii_digit() {
-                    cur = Some(cur.unwrap_or(0) * 10 + (b - b'0') as u16);
+                    cur = Some(
+                        cur.unwrap_or(0)
+                            .saturating_mul(10)
+                            .saturating_add((b - b'0') as u16),
+                    );
                     j += 1;
                 } else if b == b';' {
                     params.push(cur.unwrap_or(0));
@@ -64,8 +68,77 @@ pub fn scan_modify_other_keys(bytes: &[u8]) -> Option<ModifyOtherKeys> {
     result
 }
 
+/// Parse all `;`-separated numeric parameters in a `CSI ? p1 ; p2 ; ... final`
+/// sequence starting right after `ESC [ ?`. Returns `(next_index, final_byte, params)`.
+fn parse_dec_private_csi(bytes: &[u8], start: usize) -> (usize, Option<u8>, Vec<u32>) {
+    let mut j = start;
+    let mut params = Vec::new();
+    let mut cur: Option<u32> = None;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b.is_ascii_digit() {
+            cur = Some(
+                cur.unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add((b - b'0') as u32),
+            );
+            j += 1;
+        } else if b == b';' {
+            if let Some(v) = cur.take() {
+                params.push(v);
+            }
+            j += 1;
+        } else {
+            if let Some(v) = cur.take() {
+                params.push(v);
+            }
+            return (j + 1, Some(b), params);
+        }
+    }
+    (j, None, params)
+}
+
+/// Scan a VT byte run for DECSET/DECRST 2026 (synchronized output) and return
+/// the *final* mode state observed in stream order:
+/// - `Some(true)` if the last 2026 sequence was `?2026h` (begin),
+/// - `Some(false)` if the last 2026 sequence was `?2026l` (end),
+/// - `None` if no 2026 sequence appeared.
+///
+/// DECSET 2026 is a boolean terminal mode (not a reference-counted stack), so
+/// repeated `?2026h` followed by a single `?2026l` ends synchronized output,
+/// and `?2026l` followed by `?2026h` leaves it open.
+pub fn scan_sync_2026_state(bytes: &[u8]) -> Option<bool> {
+    let mut state: Option<bool> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'[') && bytes.get(i + 2) == Some(&b'?') {
+            let (next_i, final_byte, params) = parse_dec_private_csi(bytes, i + 3);
+            if matches!(final_byte, Some(b'h') | Some(b'l')) {
+                for p in params {
+                    if p == 2026 {
+                        state = match final_byte {
+                            Some(b'h') => Some(true),
+                            Some(b'l') => Some(false),
+                            _ => state,
+                        };
+                    }
+                }
+            }
+            i = next_i;
+            continue;
+        }
+        i += 1;
+    }
+    state
+}
+
 /// Scan a VT byte run for DECSET/DECRST 2026 (synchronized output).
-/// Returns `(begin_count, end_count)` of `?2026h` / `?2026l` sequences found.
+/// Returns `(begin_count, end_count)` of `?2026h` / `?2026l` sequences found,
+/// including combined DECSET forms like `\x1b[?1004;2026h`.
 pub fn scan_sync_2026(bytes: &[u8]) -> (u32, u32) {
     let mut begin = 0u32;
     let mut end = 0u32;
@@ -76,26 +149,19 @@ pub fn scan_sync_2026(bytes: &[u8]) -> (u32, u32) {
             continue;
         }
         if bytes.get(i + 1) == Some(&b'[') && bytes.get(i + 2) == Some(&b'?') {
-            // CSI ? ... h/l — scan param
-            let mut j = i + 3;
-            let mut num: u32 = 0;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                num = num * 10 + (bytes[j] - b'0') as u32;
-                j += 1;
-            }
-            // Skip any trailing sub-params (`?2026;1h`) so the final byte check
-            // below lands on h/l rather than a semicolon.
-            while j < bytes.len() && (bytes[j] == b';' || bytes[j].is_ascii_digit()) {
-                j += 1;
-            }
-            if num == 2026 {
-                match bytes.get(j) {
-                    Some(&b'h') => begin += 1,
-                    Some(&b'l') => end += 1,
-                    _ => {}
+            let (next_i, final_byte, params) = parse_dec_private_csi(bytes, i + 3);
+            if matches!(final_byte, Some(b'h') | Some(b'l')) {
+                for p in params {
+                    if p == 2026 {
+                        match final_byte {
+                            Some(b'h') => begin = begin.saturating_add(1),
+                            Some(b'l') => end = end.saturating_add(1),
+                            _ => {}
+                        }
+                    }
                 }
             }
-            i = if j < bytes.len() { j + 1 } else { j };
+            i = next_i;
             continue;
         }
         i += 1;
@@ -107,10 +173,7 @@ pub fn scan_sync_2026(bytes: &[u8]) -> (u32, u32) {
 ///
 /// Returns `Some(true)` if the run last enabled pixel reporting (`CSI ? 1016 h`),
 /// `Some(false)` if it last disabled it (`CSI ? 1016 l`), or `None` if neither
-/// appears. alacritty_terminal/vte do not model mode 1016, so glassy intercepts it
-/// here and tracks the state in `App::sgr_pixel_mouse`; `report_mouse` then encodes
-/// pixel coordinates instead of cell coordinates. The *last* 1016 toggle in the
-/// run wins (matching how a terminal applies them in order).
+/// appears. Supports combined DECSET forms like `\x1b[?1000;1006;1016h`.
 pub fn scan_sgr_pixel_1016(bytes: &[u8]) -> Option<bool> {
     let mut state: Option<bool> = None;
     let mut i = 0;
@@ -120,24 +183,19 @@ pub fn scan_sgr_pixel_1016(bytes: &[u8]) -> Option<bool> {
             continue;
         }
         if bytes.get(i + 1) == Some(&b'[') && bytes.get(i + 2) == Some(&b'?') {
-            let mut j = i + 3;
-            let mut num: u32 = 0;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                num = num * 10 + (bytes[j] - b'0') as u32;
-                j += 1;
-            }
-            // Tolerate sub-params (`?1016;1h`) before the final h/l.
-            while j < bytes.len() && (bytes[j] == b';' || bytes[j].is_ascii_digit()) {
-                j += 1;
-            }
-            if num == 1016 {
-                match bytes.get(j) {
-                    Some(&b'h') => state = Some(true),
-                    Some(&b'l') => state = Some(false),
-                    _ => {}
+            let (next_i, final_byte, params) = parse_dec_private_csi(bytes, i + 3);
+            if matches!(final_byte, Some(b'h') | Some(b'l')) {
+                for p in params {
+                    if p == 1016 {
+                        state = match final_byte {
+                            Some(b'h') => Some(true),
+                            Some(b'l') => Some(false),
+                            _ => state,
+                        };
+                    }
                 }
             }
-            i = if j < bytes.len() { j + 1 } else { j };
+            i = next_i;
             continue;
         }
         i += 1;
@@ -145,16 +203,68 @@ pub fn scan_sgr_pixel_1016(bytes: &[u8]) -> Option<bool> {
     state
 }
 
+/// Parse an ASCII decimal token into `u32` using saturating arithmetic.
+fn parse_sgr_num(tok: &[u8]) -> Option<u32> {
+    if tok.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in tok {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.saturating_mul(10).saturating_add((b - b'0') as u32);
+    }
+    Some(val)
+}
+
+/// Inspect a plain SGR parameter slice (bytes between `CSI` and final `'m'`)
+/// for top-level SGR 5 (slow blink) or SGR 6 (rapid blink), skipping extended
+/// color arguments (`38`/`48`/`58` followed by `;5;N` or `;2;R;G;B`, or colon
+/// subparameters like `38:5:196` / `4:5`).
+fn sgr_params_have_blink(params: &[u8]) -> bool {
+    let toks: Vec<&[u8]> = params.split(|&b| b == b';').collect();
+    let mut k = 0;
+    while k < toks.len() {
+        let tok = toks[k];
+        if tok.contains(&b':') {
+            // Colon subparameters (e.g. `38:5:196`, `4:5`): only the leading
+            // code before `:` is an SGR attribute, and blink (5/6) never takes
+            // colon subparams.
+            k += 1;
+            continue;
+        }
+        if let Some(val) = parse_sgr_num(tok) {
+            if matches!(val, 38 | 48 | 58) {
+                // Extended fg/bg/underline color in legacy semicolon form:
+                //   38;5;N       -> skip 5 and N
+                //   38;2;R;G;B   -> skip 2, R, G, B
+                match toks.get(k + 1).and_then(|t| parse_sgr_num(t)) {
+                    Some(5) => {
+                        k += 3;
+                        continue;
+                    }
+                    Some(2) => {
+                        k += 5;
+                        continue;
+                    }
+                    _ => {}
+                }
+            } else if val == 5 || val == 6 {
+                return true;
+            }
+        }
+        k += 1;
+    }
+    false
+}
+
 /// Scan a VT byte run for SGR text-blink attributes (SGR 5 = slow, SGR 6 = rapid).
 ///
-/// Returns `true` if any `CSI 5 m` or `CSI 6 m` sequence (or compound SGRs
-/// containing parameter 5 or 6) is found. This is a positive-only detection:
-/// `false` means no blink SGRs were seen, but it does not mean no blinking cells
-/// exist (they may have been set in a previous read). The caller uses this to arm
-/// the text-blink timer.
-///
-/// Note: alacritty_terminal silently ignores SGR 5/6, so we scan the raw bytes
-/// ourselves to detect whether blinking cells exist on screen.
+/// Returns `true` if any plain `CSI ... m` SGR sequence sets parameter 5 or 6
+/// as a top-level SGR attribute (ignoring non-SGR sequences such as `CSI 5;1H`,
+/// private CSI sequences such as `CSI ?5h`, and 256-color/RGB payloads such as
+/// `CSI 38;5;196m` or `CSI 38;2;5;6;7m`).
 pub fn scan_has_blink_sgr(bytes: &[u8]) -> bool {
     let mut i = 0;
     while i < bytes.len() {
@@ -168,38 +278,25 @@ pub fn scan_has_blink_sgr(bytes: &[u8]) -> bool {
             continue;
         }
         let mut j = i + 2;
-        // Skip private-mode prefix chars (< > = ?)
-        while j < bytes.len() && matches!(bytes[j], b'<' | b'>' | b'=' | b'?') {
+        // Plain SGR has no private-mode prefix (< > = ?). Skip private CSI
+        // sequences completely so e.g. `CSI ?5h` or `CSI >4;5m` never match.
+        if matches!(bytes.get(j), Some(b'<' | b'>' | b'=' | b'?')) {
+            j += 1;
+            while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                j += 1;
+            }
+            i = if j < bytes.len() { j + 1 } else { j };
+            continue;
+        }
+        let params_start = j;
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';' || bytes[j] == b':')
+        {
             j += 1;
         }
-        // Collect parameters up to the final byte.
-        let mut cur: Option<u32> = None;
-        let mut found = false;
-        while j < bytes.len() {
-            let b = bytes[j];
-            if b.is_ascii_digit() {
-                cur = Some(cur.unwrap_or(0) * 10 + (b - b'0') as u32);
-                j += 1;
-            } else if b == b';' || b == b':' {
-                // Check the param accumulated so far.
-                if matches!(cur, Some(5) | Some(6)) {
-                    found = true;
-                }
-                cur = None;
-                j += 1;
-            } else {
-                // Final byte.
-                if b == b'm' && matches!(cur, Some(5) | Some(6)) {
-                    found = true;
-                }
-                j += 1;
-                break;
-            }
-        }
-        if found {
+        if bytes.get(j) == Some(&b'm') && sgr_params_have_blink(&bytes[params_start..j]) {
             return true;
         }
-        i = j;
+        i = if j < bytes.len() { j + 1 } else { j };
     }
     false
 }

@@ -297,13 +297,16 @@ pub(super) fn dispatch(
             // SGR 5/6 (text blink) detected in the byte stream of the active
             // session. Arm the text-blink timer so `about_to_wait` drives phase
             // flips and periodic redraws (like the cursor-blink timer). Only the
-            // active focused pane can have its blinking cells visible on screen.
-            if id == app.active_focused_id() && !app.text_blink_active {
+            // active focused pane can have its blinking cells visible on screen;
+            // ignore background sessions without forcing a spurious redraw.
+            if id != app.active_focused_id() {
+                return;
+            }
+            if !app.text_blink_active {
                 app.text_blink_active = true;
                 app.text_blink_on = true;
                 app.text_blink_at = Instant::now() + BLINK_INTERVAL;
             }
-            // Already active or not our session: still mark dirty for the redraw.
         }
         UserEvent::TextBlinkCleared(id) => {
             // The active pane's screen was erased/reset, wiping any blinking cells.

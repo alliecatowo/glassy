@@ -231,10 +231,17 @@ impl App {
             return;
         };
         let m = renderer.cell_metrics();
-        let pad = renderer.pad();
-        let goy = super::tab_bar_h(m.height);
-        let x = col as f32 * m.width + pad;
-        let y = row as f32 * m.height + pad + goy;
+        let (ox, oy) = if let Some(rect) = self.focused_pane_rect() {
+            let pad = renderer.pad();
+            (rect.x as f32 + pad, rect.y as f32 + pad)
+        } else {
+            (
+                renderer.pad_left(),
+                renderer.pad_top() + self.effective_tab_bar_h(),
+            )
+        };
+        let x = col as f32 * m.width + ox;
+        let y = row as f32 * m.height + oy;
         let w = match &self.preedit {
             Some(p) if !p.is_empty() => p.display_cols().max(1) as f32 * m.width,
             _ => m.width,

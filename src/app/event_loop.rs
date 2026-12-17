@@ -250,12 +250,18 @@ impl ApplicationHandler<UserEvent> for App {
         // At resume the first (single) tab does not yet exist, so the strip is
         // hidden in Auto mode — reserve 0 (plus the macOS traffic-light inset so
         // content clears the floating window buttons); reflowed when a 2nd tab opens.
+        // Pass `window.scale_factor()` explicitly here because `self.window` is
+        // not stored until after the initial PTY spawn below; otherwise Retina
+        // displays would fall back to 1.0× and spawn with extra clipped rows.
         let strip_h = if self.tab_bar_visible() {
             tab_bar_h(m.height)
         } else {
             0.0
         }
-        .max(self.chrome_top_inset());
+        .max(Self::chrome_top_inset_for(
+            self.config.decorations,
+            window.scale_factor() as f32,
+        ));
         let (cols, rows) = Self::grid_for(
             size,
             m.width,

@@ -35,7 +35,7 @@ use super::*;
 
 /// A detected plain-text link span on a single terminal row.
 #[derive(Debug, Clone)]
-pub(crate) struct PlainLink {
+pub struct PlainLink {
     /// The resolved URI (`http://…`, `https://…`, or `file://…`).
     pub uri: String,
     /// Start column (inclusive).
@@ -112,7 +112,7 @@ impl App {
 /// `text` is a char-by-char rendering of the row; `col_map[i]` maps the `i`-th
 /// character of `text` back to its terminal column.  Null bytes (`\0`) are
 /// sentinel separators that break the scan (used for OSC 8 cells above).
-pub(crate) fn scan_plain_links(text: &str, col_map: &[usize]) -> Vec<PlainLink> {
+pub fn scan_plain_links(text: &str, col_map: &[usize]) -> Vec<PlainLink> {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     let mut links = Vec::new();

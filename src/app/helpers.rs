@@ -536,11 +536,7 @@ pub(crate) fn unit_len(cells: &[Indexed<&Cell>], start: usize) -> usize {
 /// anything; a leading emoji modifier / variation selector / second regional
 /// indicator also joins). Returns the code points to append after the base cell's
 /// char and the number of `cells` entries the whole cluster consumed (>= 1).
-pub(crate) fn build_grapheme(
-    cells: &[Indexed<&Cell>],
-    start: usize,
-    line: i32,
-) -> (Vec<char>, usize) {
+pub fn build_grapheme(cells: &[Indexed<&Cell>], start: usize, line: i32) -> (Vec<char>, usize) {
     let base = cells[start].cell;
     let mut combiners: Vec<char> = base.zerowidth().unwrap_or(&[]).to_vec();
     let mut consumed = unit_len(cells, start);
