@@ -96,6 +96,13 @@ impl FoldState {
         }
     }
 
+    /// Unfold the block with `block_id` if currently folded. Returns `true` if
+    /// it was folded (and is now unfolded), or `false` if it was already
+    /// expanded.
+    pub fn unfold(&mut self, block_id: u64) -> bool {
+        self.folded.remove(&block_id)
+    }
+
     /// Whether any block is folded (drives whether the render path does the extra
     /// per-row fold work at all).
     pub fn any(&self) -> bool {
@@ -435,8 +442,11 @@ impl App {
     /// Select a finished command's output body (`[output_row.max(prompt_row + 1),
     /// end_row)`) as one `Lines`-granularity selection, for the gutter
     /// click-to-select affordance. `block_id` identifies the block, as returned
-    /// by [`Self::command_block_gutter_click_at`]. Returns `false` (no-op) if
-    /// the block no longer exists, hasn't finished, or has an empty output range.
+    /// by [`Self::command_block_gutter_click_at`]. Selecting a folded block's
+    /// output automatically unfolds it (and requests a full redraw) so the
+    /// selection is immediately visible rather than concealed behind the opaque
+    /// fold veil. Returns `false` (no-op, leaving fold state unchanged) if the
+    /// block no longer exists, hasn't finished, or has an empty output range.
     pub(crate) fn select_command_output(&mut self, block_id: u64) -> bool {
         let Some(pty) = self.pty.as_ref() else {
             return false;
@@ -457,15 +467,17 @@ impl App {
         let cols = term.grid().columns();
         let oldest = -(term.grid().history_size() as i32);
         let newest = term.grid().screen_lines() as i32 - 1;
-        let Some((start, end)) =
-            output_selection_points(range.0, range.1, range.2, cols, oldest, newest)
-        else {
-            return false;
-        };
-        let mut sel = Selection::new(SelectionType::Lines, start, Side::Left);
-        sel.update(end, Side::Right);
-        term.selection = Some(sel);
-        true
+        let selection = output_selection_points(range.0, range.1, range.2, cols, oldest, newest);
+        if let Some((start, end)) = selection {
+            let mut sel = Selection::new(SelectionType::Lines, start, Side::Left);
+            sel.update(end, Side::Right);
+            term.selection = Some(sel);
+        }
+        drop(term);
+        if unfold_on_output_selection(&mut self.fold_state, block_id, selection) {
+            self.force_full_redraw = true;
+        }
+        selection.is_some()
     }
 
     /// Headless capture hook (`GLASSY_CMDBLOCK`): seed the active pane's
@@ -1199,6 +1211,20 @@ pub fn output_selection_points(
     ))
 }
 
+/// Unfold `block_id` in `fold_state` when selecting its output succeeded
+/// (`selection.is_some()`), so the opaque fold veil clears immediately and the
+/// selected lines are visible. Returns `true` when `block_id` was previously
+/// folded (signaling that a full redraw is needed); leaves `fold_state`
+/// untouched and returns `false` when `selection` is `None` or the block was
+/// already expanded.
+pub(crate) fn unfold_on_output_selection(
+    fold_state: &mut FoldState,
+    block_id: u64,
+    selection: Option<(Point, Point)>,
+) -> bool {
+    selection.is_some() && fold_state.unfold(block_id)
+}
+
 /// Convert HSV (hue 0..360, saturation/value 0..1) to an sRGB `(r, g, b)` triple
 /// with each component in `0..=255`. Used by the `GLASSY_IMGDEMO` swatch generator.
 fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
@@ -1279,6 +1305,116 @@ mod tests {
         assert!(!f.toggle(5)); // now unfolded
         assert!(!f.is_folded(5));
         assert!(!f.any());
+    }
+
+    #[test]
+    fn fold_state_unfold_removes_only_targeted_block() {
+        let mut f = FoldState::default();
+        assert!(!f.unfold(10));
+        assert!(!f.any());
+
+        assert!(f.toggle(10));
+        assert!(f.toggle(20));
+        assert!(f.is_folded(10));
+        assert!(f.is_folded(20));
+
+        // Unfolding block 10 returns true and leaves block 20 folded.
+        assert!(f.unfold(10));
+        assert!(!f.is_folded(10));
+        assert!(f.is_folded(20));
+        assert!(f.any());
+
+        // Unfolding an already-unfolded or unknown block returns false and preserves other folds.
+        assert!(!f.unfold(10));
+        assert!(!f.unfold(99));
+        assert!(f.is_folded(20));
+
+        // Unfolding the last folded block empties the set.
+        assert!(f.unfold(20));
+        assert!(!f.is_folded(20));
+        assert!(!f.any());
+    }
+
+    #[test]
+    fn unfold_on_output_selection_reveals_folded_block_and_preserves_other_folds() {
+        let mut blocks = VecDeque::new();
+        // Block 10: finished, output rows 3..8 (5 lines).
+        blocks.push_back(block(10, 2, Some(3), Some(8), Some(0)));
+        // Block 20: finished, output rows 10..15 (5 lines).
+        blocks.push_back(block(20, 9, Some(10), Some(15), Some(1)));
+        // Block 30: finished with empty output (output_row == end_row == 16).
+        blocks.push_back(block(30, 15, Some(16), Some(16), Some(0)));
+        // Block 40: still running (end_row is None).
+        blocks.push_back(block(40, 17, Some(18), None, None));
+
+        let mut folds = FoldState::default();
+        folds.toggle(10);
+        folds.toggle(20);
+        folds.toggle(30);
+        folds.toggle(40);
+
+        // Initially both output-bearing folded blocks (10 and 20) are veiled.
+        let initial_ranges = build_fold_ranges(&blocks, &folds, 0, 24);
+        assert_eq!(initial_ranges.len(), 2);
+        assert_eq!(
+            (initial_ranges[0].start_vp, initial_ranges[0].end_vp),
+            (3, 8)
+        );
+        assert_eq!(
+            (initial_ranges[1].start_vp, initial_ranges[1].end_vp),
+            (10, 15)
+        );
+
+        // Empty output or zero-width grid (selection == None) must NOT mutate fold state.
+        let empty_sel = output_selection_points(15, 16, 16, 80, -100, 23);
+        assert!(empty_sel.is_none());
+        assert!(!unfold_on_output_selection(&mut folds, 30, empty_sel));
+        assert!(folds.is_folded(30));
+
+        let no_cols_sel = output_selection_points(2, 3, 8, 0, -100, 23);
+        assert!(no_cols_sel.is_none());
+        assert!(!unfold_on_output_selection(&mut folds, 10, no_cols_sel));
+        assert!(folds.is_folded(10));
+
+        // Unfinished block (no end_row => no selection) must NOT mutate fold state.
+        let unfinished_sel = blocks[3]
+            .output_row
+            .zip(blocks[3].end_row)
+            .and_then(|(o, e)| output_selection_points(blocks[3].prompt_row, o, e, 80, -100, 23));
+        assert!(unfinished_sel.is_none());
+        assert!(!unfold_on_output_selection(&mut folds, 40, unfinished_sel));
+        assert!(folds.is_folded(40));
+
+        // Successful output selection on folded block 10 unfolds ONLY block 10 so
+        // `build_fold_ranges` immediately stops masking rows 3..8 while preserving block 20.
+        let sel_10 = output_selection_points(2, 3, 8, 80, -100, 23);
+        assert!(sel_10.is_some());
+        assert!(unfold_on_output_selection(&mut folds, 10, sel_10));
+        assert!(!folds.is_folded(10));
+        assert!(folds.is_folded(20));
+
+        let ranges_after = build_fold_ranges(&blocks, &folds, 0, 24);
+        assert_eq!(ranges_after.len(), 1);
+        assert_eq!(
+            (
+                ranges_after[0].start_vp,
+                ranges_after[0].end_vp,
+                ranges_after[0].hidden_lines,
+            ),
+            (10, 15, 5)
+        );
+
+        let badges_after = build_badges(&blocks, &folds, 0, 24, true, true);
+        assert_eq!(badges_after.len(), 3);
+        assert_eq!(badges_after[0].vp_row, 2);
+        assert!(!badges_after[0].folded);
+        assert_eq!(badges_after[1].vp_row, 9);
+        assert!(badges_after[1].folded);
+
+        // Selecting an already-unfolded block returns false (no redundant redraw)
+        // and still preserves unrelated folded blocks.
+        assert!(!unfold_on_output_selection(&mut folds, 10, sel_10));
+        assert!(folds.is_folded(20));
     }
 
     #[test]
