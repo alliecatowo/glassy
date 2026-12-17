@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::num::NonZeroUsize;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,121 @@ pub(crate) const PTY_POLL_EVENTS_CAP: usize = 64;
 /// recursion and only uses stack for the fixed-size read buffer plus a handful of
 /// local variables. 256 KiB is ample and cuts the per-session RSS footprint.
 pub(crate) const PTY_THREAD_STACK: usize = 256 * 1024; // 256 KiB
+
+/// Maximum consecutive transient poller re-registration failures tolerated
+/// before treating the poller as unrecoverable and exiting the PTY loop.
+const MAX_REARM_RETRIES: u8 = 8;
+
+/// Delay before retrying a transiently failed poller re-registration so queued
+/// writes (`Level` mode) and reads (`Oneshot` mode) recover promptly without
+/// busy-spinning.
+const REARM_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Put `fd` into non-blocking mode via `FIONBIO`.
+///
+/// Rejects negative file descriptors with `EBADF` before calling
+/// [`BorrowedFd::borrow_raw`], whose validity niche forbids `-1`.
+fn enable_nonblocking(fd: RawFd) -> std::io::Result<()> {
+    if fd < 0 {
+        return Err(std::io::Error::from(rustix::io::Errno::BADF));
+    }
+    // SAFETY: `fd >= 0` was verified above (so it cannot violate `BorrowedFd`'s
+    // `-1` niche), and the borrow only lives for this `ioctl` syscall.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    rustix::io::ioctl_fionbio(borrowed, true).map_err(std::io::Error::from)
+}
+
+/// Outcome of reconciling the poller's registered interest with the PTY loop's
+/// current write-queue state.
+#[derive(Debug)]
+enum RearmOutcome {
+    /// Poller already matches the desired interest or was updated successfully.
+    Ok,
+    /// `reregister` failed transiently; `want_write` was NOT advanced and the
+    /// caller should wake by [`PollerRearm::retry_deadline`] to retry.
+    Retry { err: std::io::Error, attempt: u8 },
+    /// `reregister` failed unrecoverably (non-transient error or retry budget
+    /// exhausted); the caller should exit the PTY loop cleanly.
+    Fatal(std::io::Error),
+}
+
+/// State machine tracking committed poller writable interest and bounded retry
+/// scheduling across `pty.reregister` calls.
+///
+/// `want_write` advances ONLY on `Ok(())`: a failed `false -> true` transition
+/// in `Level` mode keeps `want_write == false` and schedules `retry_at` so
+/// queued paste bytes are never stranded, a failed `true -> false` transition
+/// retries disarming writable interest, and a failed `Oneshot` rearm wakes via
+/// `retry_at` so reads cannot stall indefinitely.
+#[derive(Default)]
+struct PollerRearm {
+    /// Whether writable interest is currently committed in the poller.
+    want_write: bool,
+    /// Deadline at which `poller.wait` must wake to retry a failed rearm.
+    retry_at: Option<Instant>,
+    /// Number of consecutive transient rearm failures since the last `Ok(())`.
+    consecutive_failures: u8,
+}
+
+impl PollerRearm {
+    /// Earliest instant at which the loop must wake to retry a failed rearm.
+    fn retry_deadline(&self) -> Option<Instant> {
+        self.retry_at
+    }
+
+    fn is_transient(err: &std::io::Error) -> bool {
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::OutOfMemory
+        )
+    }
+
+    /// Re-register poller interest for `need_write` (in `mode`) when needed.
+    fn rearm<F>(
+        &mut self,
+        mode: PollMode,
+        need_write: bool,
+        now: Instant,
+        reregister: F,
+    ) -> RearmOutcome
+    where
+        F: FnOnce(PollEvent, PollMode) -> std::io::Result<()>,
+    {
+        let needs_rearm =
+            mode == PollMode::Oneshot || need_write != self.want_write || self.retry_at.is_some();
+        if !needs_rearm {
+            return RearmOutcome::Ok;
+        }
+        let interest = if need_write {
+            PollEvent::all(0)
+        } else {
+            PollEvent::readable(0)
+        };
+        match reregister(interest, mode) {
+            Ok(()) => {
+                self.want_write = need_write;
+                self.retry_at = None;
+                self.consecutive_failures = 0;
+                RearmOutcome::Ok
+            }
+            Err(err) => {
+                if Self::is_transient(&err) && self.consecutive_failures < MAX_REARM_RETRIES {
+                    self.consecutive_failures += 1;
+                    self.retry_at = Some(now + REARM_RETRY_DELAY);
+                    RearmOutcome::Retry {
+                        err,
+                        attempt: self.consecutive_failures,
+                    }
+                } else {
+                    self.retry_at = None;
+                    RearmOutcome::Fatal(err)
+                }
+            }
+        }
+    }
+}
 
 /// Input bound for the child that the kernel has not accepted yet.
 ///
@@ -133,10 +248,17 @@ pub(crate) fn run_loop(
     // opportunistically (see `PendingInput`); a blocking `write_all` here would
     // stop us reading the child's output, and a child blocked writing output
     // stops reading our input: a deadlock on large pastes.
-    let _ = rustix::io::ioctl_fionbio(unsafe { BorrowedFd::borrow_raw(fd) }, true);
+    if let Err(e) = enable_nonblocking(fd) {
+        log::error!(
+            "pty {}: failed to set non-blocking mode on fd {fd}: {e}",
+            proxy.id
+        );
+        drop(pty);
+        EventListener::send_event(&proxy, Event::Exit);
+        return;
+    }
     let mut pending_input = PendingInput::default();
-    // Whether writable interest is currently registered with the poller.
-    let mut want_write = false;
+    let mut poller_rearm = PollerRearm::default();
     let mode = if poller.supports_level() {
         PollMode::Level
     } else {
@@ -147,16 +269,22 @@ pub(crate) fn run_loop(
     // when a background job still holds the slave PTY fd open.
     // SAFETY: `pty` is owned by this thread for the whole loop; we deregister
     // it from the poller before `pty` is dropped at return.
-    if unsafe { pty.register(&poller, PollEvent::readable(0), mode) }.is_err() {
+    if let Err(e) = unsafe { pty.register(&poller, PollEvent::readable(0), mode) } {
+        log::error!("pty {}: failed to register with poller: {e}", proxy.id);
+        // Best-effort deregister in case `pty.register` added the master fd
+        // before failing on the SIGCHLD signal pipe.
+        let _ = pty.deregister(&poller);
+        drop(pty);
+        EventListener::send_event(&proxy, Event::Exit);
         return;
     }
 
     let mut events = Events::with_capacity(NonZeroUsize::new(PTY_POLL_EVENTS_CAP).unwrap());
     let mut buf = vec![0u8; PTY_READ_BUF];
     let mut last_alt = false;
-    // Set true only on the paths that actually mean the child is gone (EOF / read
-    // error / SIGCHLD ChildEvent::Exited). A transient poller error or a UI-initiated
-    // shutdown must NOT report a child exit, which would wrongly close the session.
+    // Set true on paths where the session must close (EOF / read error /
+    // SIGCHLD ChildEvent::Exited / unrecoverable poller rearm failure). A
+    // UI-initiated shutdown must NOT report an exit back to the UI.
     let mut child_exited = false;
 
     // ---- Synchronized output state (DECSET 2026) --------------------------------
@@ -194,16 +322,18 @@ pub(crate) fn run_loop(
     // ---- End command-zone capture -----------------------------------------------
 
     'main: loop {
-        // Compute the poll timeout: while inside a sync bracket (tracked either
-        // by our DECSET 2026 scanner or by vte's internal sync buffer), wake at
-        // the earliest deadline so we never stall the UI or trap buffered bytes.
+        // Compute the poll timeout: wake at the earliest of any active sync
+        // deadline (our DECSET 2026 scanner or vte's internal sync buffer) and
+        // any scheduled poller-rearm retry deadline, so we never stall the UI,
+        // trap buffered bytes, strand queued writes, or stall oneshot reads.
         let now = Instant::now();
         let glassy_deadline = if sync_open { sync_deadline } else { None };
         let vte_deadline = processor.sync_timeout().sync_timeout();
-        let next_deadline = match (glassy_deadline, vte_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let rearm_deadline = poller_rearm.retry_deadline();
+        let next_deadline = [glassy_deadline, vte_deadline, rearm_deadline]
+            .into_iter()
+            .flatten()
+            .min();
         let timeout = next_deadline.map(|d| d.saturating_duration_since(now));
 
         events.clear();
@@ -601,15 +731,27 @@ pub(crate) fn run_loop(
 
         // Ask for writability only while input is queued (otherwise a writable
         // pty would wake us constantly). Oneshot mode must re-arm every pass.
+        // `PollerRearm` commits `want_write` only on `Ok(())`, schedules a
+        // bounded retry on transient errors, and exits cleanly on fatal errors.
         let need_write = !pending_input.is_empty();
-        if mode == PollMode::Oneshot || need_write != want_write {
-            want_write = need_write;
-            let interest = if need_write {
-                PollEvent::all(0)
-            } else {
-                PollEvent::readable(0)
-            };
-            let _ = pty.reregister(&poller, interest, mode);
+        match poller_rearm.rearm(mode, need_write, Instant::now(), |interest, poll_mode| {
+            pty.reregister(&poller, interest, poll_mode)
+        }) {
+            RearmOutcome::Ok => {}
+            RearmOutcome::Retry { err, attempt } => {
+                log::warn!(
+                    "pty {}: transient poller reregister failure ({attempt}/{MAX_REARM_RETRIES}), retrying: {err}",
+                    proxy.id
+                );
+            }
+            RearmOutcome::Fatal(err) => {
+                log::error!(
+                    "pty {}: unrecoverable poller reregister failure: {err}",
+                    proxy.id
+                );
+                child_exited = true;
+                break 'main;
+            }
         }
     }
 
@@ -725,5 +867,280 @@ mod tests {
             1,
             "PTY_THREAD_STACK must be a power of two"
         );
+    }
+
+    #[test]
+    fn enable_nonblocking_rejects_negative_fd_with_ebadf() {
+        let expected_ebadf = std::io::Error::from(rustix::io::Errno::BADF).raw_os_error();
+        assert!(expected_ebadf.is_some());
+
+        let err = enable_nonblocking(-1).expect_err("fd -1 must fail without UB");
+        assert_eq!(err.raw_os_error(), expected_ebadf);
+
+        let err_other = enable_nonblocking(-42).expect_err("negative fd must fail without UB");
+        assert_eq!(err_other.raw_os_error(), expected_ebadf);
+    }
+
+    #[test]
+    fn enable_nonblocking_succeeds_on_valid_unix_stream_fd() {
+        let (mut reader, writer) =
+            std::os::unix::net::UnixStream::pair().expect("UnixStream::pair");
+        enable_nonblocking(reader.as_raw_fd()).expect("enable_nonblocking must succeed");
+
+        let mut byte = [0u8; 1];
+        let err = reader
+            .read(&mut byte)
+            .expect_err("empty non-blocking read must return WouldBlock");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        drop(writer);
+    }
+
+    #[test]
+    fn poller_rearm_level_transient_failure_preserves_want_write_and_retries() {
+        let mut rearm = PollerRearm::default();
+        let t0 = Instant::now();
+
+        // Steady state (`need_write == false == want_write`, no retry pending):
+        // must not call `reregister`.
+        let mut calls = Vec::new();
+        let outcome = rearm.rearm(PollMode::Level, false, t0, |interest, mode| {
+            calls.push((interest, mode));
+            Ok(())
+        });
+        assert!(matches!(outcome, RearmOutcome::Ok));
+        assert!(calls.is_empty());
+        assert!(!rearm.want_write);
+        assert!(rearm.retry_deadline().is_none());
+
+        // `false -> true` transition fails transiently: `want_write` must NOT
+        // advance, and `retry_at` must be scheduled so queued paste bytes wake
+        // and retry.
+        let outcome = rearm.rearm(PollMode::Level, true, t0, |interest, mode| {
+            calls.push((interest, mode));
+            Err(std::io::ErrorKind::Interrupted.into())
+        });
+        assert!(
+            matches!(outcome, RearmOutcome::Retry { attempt: 1, .. }),
+            "expected Retry(1), got {outcome:?}"
+        );
+        assert_eq!(calls, vec![(PollEvent::all(0), PollMode::Level)]);
+        assert!(
+            !rearm.want_write,
+            "want_write must not advance on failed reregister"
+        );
+        assert_eq!(rearm.retry_deadline(), Some(t0 + REARM_RETRY_DELAY));
+        assert_eq!(rearm.consecutive_failures, 1);
+
+        // Retry re-requests `PollEvent::all(0)` and commits `want_write = true`
+        // once `reregister` returns `Ok(())`.
+        let t1 = t0 + REARM_RETRY_DELAY;
+        let outcome = rearm.rearm(PollMode::Level, true, t1, |interest, mode| {
+            calls.push((interest, mode));
+            Ok(())
+        });
+        assert!(matches!(outcome, RearmOutcome::Ok));
+        assert_eq!(
+            calls,
+            vec![
+                (PollEvent::all(0), PollMode::Level),
+                (PollEvent::all(0), PollMode::Level),
+            ]
+        );
+        assert!(rearm.want_write);
+        assert!(rearm.retry_deadline().is_none());
+        assert_eq!(rearm.consecutive_failures, 0);
+
+        // Steady state with `want_write == true`: no redundant `reregister`.
+        let outcome = rearm.rearm(PollMode::Level, true, t1, |interest, mode| {
+            calls.push((interest, mode));
+            Ok(())
+        });
+        assert!(matches!(outcome, RearmOutcome::Ok));
+        assert_eq!(calls.len(), 2);
+
+        // `true -> false` transition failing transiently keeps `want_write = true`
+        // until retry succeeds.
+        let outcome = rearm.rearm(PollMode::Level, false, t1, |interest, mode| {
+            calls.push((interest, mode));
+            Err(std::io::ErrorKind::WouldBlock.into())
+        });
+        assert!(
+            matches!(outcome, RearmOutcome::Retry { attempt: 1, .. }),
+            "expected Retry(1), got {outcome:?}"
+        );
+        assert!(rearm.want_write);
+        assert_eq!(rearm.retry_deadline(), Some(t1 + REARM_RETRY_DELAY));
+
+        let t2 = t1 + REARM_RETRY_DELAY;
+        let outcome = rearm.rearm(PollMode::Level, false, t2, |interest, mode| {
+            calls.push((interest, mode));
+            Ok(())
+        });
+        assert!(matches!(outcome, RearmOutcome::Ok));
+        assert!(!rearm.want_write);
+        assert!(rearm.retry_deadline().is_none());
+        assert_eq!(rearm.consecutive_failures, 0);
+        assert_eq!(
+            calls.last(),
+            Some(&(PollEvent::readable(0), PollMode::Level))
+        );
+    }
+
+    #[test]
+    fn poller_rearm_level_retry_pending_reconciles_when_need_write_reverts() {
+        let mut rearm = PollerRearm::default();
+        let t0 = Instant::now();
+
+        let outcome = rearm.rearm(PollMode::Level, true, t0, |_, _| {
+            Err(std::io::ErrorKind::Interrupted.into())
+        });
+        assert!(matches!(outcome, RearmOutcome::Retry { attempt: 1, .. }));
+        assert!(!rearm.want_write);
+        assert_eq!(rearm.retry_deadline(), Some(t0 + REARM_RETRY_DELAY));
+
+        // Even if the write queue drained before retry (`need_write == false == want_write`),
+        // a pending `retry_at` still reconciles poller state and clears retry bookkeeping.
+        let mut called_with = None;
+        let outcome = rearm.rearm(
+            PollMode::Level,
+            false,
+            t0 + REARM_RETRY_DELAY,
+            |interest, mode| {
+                called_with = Some((interest, mode));
+                Ok(())
+            },
+        );
+        assert!(matches!(outcome, RearmOutcome::Ok));
+        assert_eq!(called_with, Some((PollEvent::readable(0), PollMode::Level)));
+        assert!(!rearm.want_write);
+        assert!(rearm.retry_deadline().is_none());
+        assert_eq!(rearm.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn poller_rearm_oneshot_retries_transient_failure_and_recovers() {
+        let mut rearm = PollerRearm::default();
+        let t0 = Instant::now();
+        let mut calls = Vec::new();
+
+        // First oneshot rearm fails with WouldBlock.
+        let outcome = rearm.rearm(PollMode::Oneshot, false, t0, |interest, mode| {
+            calls.push((interest, mode));
+            Err(std::io::ErrorKind::WouldBlock.into())
+        });
+        assert!(
+            matches!(outcome, RearmOutcome::Retry { attempt: 1, .. }),
+            "expected Retry(1), got {outcome:?}"
+        );
+        assert!(!rearm.want_write);
+        assert_eq!(rearm.retry_deadline(), Some(t0 + REARM_RETRY_DELAY));
+        assert_eq!(rearm.consecutive_failures, 1);
+
+        // Second attempt fails with OutOfMemory.
+        let t1 = t0 + REARM_RETRY_DELAY;
+        let outcome = rearm.rearm(PollMode::Oneshot, false, t1, |interest, mode| {
+            calls.push((interest, mode));
+            Err(std::io::ErrorKind::OutOfMemory.into())
+        });
+        assert!(
+            matches!(outcome, RearmOutcome::Retry { attempt: 2, .. }),
+            "expected Retry(2), got {outcome:?}"
+        );
+        assert!(!rearm.want_write);
+        assert_eq!(rearm.retry_deadline(), Some(t1 + REARM_RETRY_DELAY));
+        assert_eq!(rearm.consecutive_failures, 2);
+
+        // Third attempt recovers with `Ok(())` and commits `want_write = true`.
+        let t2 = t1 + REARM_RETRY_DELAY;
+        let outcome = rearm.rearm(PollMode::Oneshot, true, t2, |interest, mode| {
+            calls.push((interest, mode));
+            Ok(())
+        });
+        assert!(matches!(outcome, RearmOutcome::Ok));
+        assert!(rearm.want_write);
+        assert!(rearm.retry_deadline().is_none());
+        assert_eq!(rearm.consecutive_failures, 0);
+
+        // Oneshot mode must still rearm on the next pass even when `need_write == want_write`.
+        let outcome = rearm.rearm(PollMode::Oneshot, true, t2, |interest, mode| {
+            calls.push((interest, mode));
+            Ok(())
+        });
+        assert!(matches!(outcome, RearmOutcome::Ok));
+        assert_eq!(
+            calls,
+            vec![
+                (PollEvent::readable(0), PollMode::Oneshot),
+                (PollEvent::readable(0), PollMode::Oneshot),
+                (PollEvent::all(0), PollMode::Oneshot),
+                (PollEvent::all(0), PollMode::Oneshot),
+            ]
+        );
+    }
+
+    #[test]
+    fn poller_rearm_non_transient_error_is_fatal_without_advancing_want_write() {
+        let now = Instant::now();
+        let make_errors: [fn() -> std::io::Error; 5] = [
+            || std::io::Error::from(rustix::io::Errno::BADF),
+            || std::io::Error::new(std::io::ErrorKind::NotFound, "enoent"),
+            || std::io::Error::new(std::io::ErrorKind::InvalidInput, "einval"),
+            || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "epipe"),
+            || std::io::Error::other("other"),
+        ];
+
+        for mode in [PollMode::Level, PollMode::Oneshot] {
+            for make_err in make_errors {
+                let mut rearm = PollerRearm::default();
+                let outcome = rearm.rearm(mode, true, now, |_, _| Err(make_err()));
+                assert!(
+                    matches!(outcome, RearmOutcome::Fatal(_)),
+                    "expected Fatal for mode {mode:?}, got {outcome:?}"
+                );
+                assert!(
+                    !rearm.want_write,
+                    "want_write must not advance on fatal error"
+                );
+                assert!(rearm.retry_deadline().is_none());
+                assert_eq!(rearm.consecutive_failures, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn poller_rearm_exhausted_transient_retries_is_fatal_without_advancing_want_write() {
+        for mode in [PollMode::Level, PollMode::Oneshot] {
+            let mut rearm = PollerRearm::default();
+            let mut now = Instant::now();
+
+            for expected_attempt in 1..=MAX_REARM_RETRIES {
+                let outcome = rearm.rearm(mode, true, now, |_, _| {
+                    Err(std::io::ErrorKind::Interrupted.into())
+                });
+                assert!(
+                    matches!(outcome, RearmOutcome::Retry { attempt, .. } if attempt == expected_attempt),
+                    "expected Retry({expected_attempt}) for {mode:?}, got {outcome:?}"
+                );
+                assert!(!rearm.want_write);
+                assert_eq!(rearm.retry_deadline(), Some(now + REARM_RETRY_DELAY));
+                now += REARM_RETRY_DELAY;
+            }
+
+            let outcome = rearm.rearm(mode, true, now, |_, _| {
+                Err(std::io::ErrorKind::Interrupted.into())
+            });
+            assert!(
+                matches!(
+                    outcome,
+                    RearmOutcome::Fatal(ref err) if err.kind() == std::io::ErrorKind::Interrupted
+                ),
+                "expected Fatal after exhausting retries for {mode:?}, got {outcome:?}"
+            );
+            assert!(
+                !rearm.want_write,
+                "want_write must not advance when retry budget is exhausted"
+            );
+            assert!(rearm.retry_deadline().is_none());
+        }
     }
 }
