@@ -170,12 +170,17 @@ impl App {
         }
     }
 
-    /// Set the active settings sidebar section, resetting the right-pane scroll.
+    /// Set the active settings sidebar section, resetting the right-pane scroll
+    /// and dropping focus from any text field belonging to the previous section
+    /// so keystrokes / IME commits can never mutate a hidden field.
     pub(crate) fn settings_set_section(&mut self, idx: usize) {
         let n = gui::SettingsSection::ALL.len();
         if idx < n && idx != self.settings_section {
             self.settings_section = idx;
             self.settings_section_scroll = 0.0;
+            self.gui_focused = None;
+            self.cancel_profile_rename();
+            self.cancel_ime_composition(None);
             self.force_full_redraw = true;
         }
     }
@@ -343,6 +348,7 @@ impl App {
         let Some(name) = self.settings_profiles.get(idx).cloned() else {
             return;
         };
+        self.cancel_ime_composition(None);
         self.settings_profile_rename = gui::TextEdit::new(&name);
         self.settings_profile_rename_ms = gui::TextInputMouse::default();
         self.settings_profile_rename_idx = Some(idx);
@@ -352,11 +358,16 @@ impl App {
     }
 
     /// Cancel an in-progress inline rename, dropping the row back to its normal
-    /// switch/rename/delete affordances.
+    /// switch/rename/delete affordances and clearing focus from the closed
+    /// rename field so subsequent keys/IME commits do not target it.
     pub(crate) fn cancel_profile_rename(&mut self) {
         self.settings_profile_rename_idx = None;
         self.settings_profile_rename = gui::TextEdit::default();
         self.settings_profile_rename_ms = gui::TextInputMouse::default();
+        if self.gui_focused == Some(gui::id("settings/profile_rename")) {
+            self.gui_focused = None;
+        }
+        self.cancel_ime_composition(None);
         self.force_full_redraw = true;
     }
 

@@ -63,7 +63,7 @@ impl App {
         // also consumed (keep editing — a re-click shouldn't switch tabs);
         // otherwise the click falls through so it can switch/act normally.
         if self.tab_rename.is_some() && button == MouseButton::Left && pressed {
-            let renaming_pos = self.tab_rename.as_ref().map(|(p, _)| *p);
+            let renaming_pos = self.tab_rename_pos();
             let (mx, my) = (self.mouse_px.0 as f32, self.mouse_px.1 as f32);
             let on_same_chip = matches!(
                 (self.strip_item_at_px(mx, my), renaming_pos),
@@ -99,10 +99,7 @@ impl App {
                     // the hit test.
                     let (mx, my) = self.gui_click_pos;
                     if !gui::hit(self.settings_panel, mx, my) {
-                        self.settings_open = false;
-                        self.set_settings_drop(gui::SettingsDrop::None);
-                        self.force_full_redraw = true;
-                        self.mark_dirty(event_loop);
+                        self.close_help_and_settings(event_loop);
                     }
                 }
             }

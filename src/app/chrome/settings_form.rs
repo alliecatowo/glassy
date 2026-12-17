@@ -588,9 +588,7 @@ impl App {
             changed = true;
         }
         if ev.close {
-            self.settings_open = false;
-            self.set_settings_drop(gui::SettingsDrop::None);
-            self.overlay_opened_by_press = false;
+            self.close_help_and_settings_state();
             changed = true;
         }
         if changed {

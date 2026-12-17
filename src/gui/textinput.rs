@@ -253,19 +253,75 @@ pub fn map_text_key(
     ctrl: bool,
     shift: bool,
 ) -> TextInputAction {
+    map_text_key_with_mods(named, text, None, ctrl, false, false, shift, false, false)
+}
+
+/// Platform-aware key mapper for overlay single-line text inputs (`Search`,
+/// `CommandPalette`, `TabRename`, `Settings` text fields).
+///
+/// On macOS (`is_macos = true`):
+/// - `Cmd+C/X/V/A` (and `Ctrl+C/X/V/A`) map to Copy/Cut/Paste/SelectAll.
+/// - `Cmd+ArrowLeft/Right` map to `Home`/`End` (with `shift` selection).
+/// - `Cmd+Backspace` maps to `DeleteToStart`.
+/// - `Option+ArrowLeft/Right` map to `WordLeft`/`WordRight` (with `shift`).
+/// - `Option+Backspace` / `Option+Delete` map to `DeleteWordBack`/`DeleteWordForward`.
+/// - `Option+Space` when `!printable_alt` inserts the composed non-breaking
+///   space from `text_with_all_modifiers` (U+00A0), while `Ctrl+Space` /
+///   `Cmd+Space` / `printable_alt`+`Space` do not insert stray spaces.
+/// - Printable keys held with `printable_alt` (e.g. `macos_option_as_alt =
+///   left|right|both` on the active Option side), `ctrl`, or `super_` return
+///   `TextInputAction::None` instead of inserting stray ASCII characters;
+///   composed Option characters (`!printable_alt`, e.g. `∫`, `£`, `{`, `é`)
+///   insert verbatim.
+#[allow(clippy::too_many_arguments)]
+pub fn map_text_key_with_mods(
+    named: Option<&str>,
+    text: Option<&str>,
+    text_with_all_modifiers: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    super_: bool,
+    shift: bool,
+    is_macos: bool,
+    printable_alt: bool,
+) -> TextInputAction {
     use TextInputAction as A;
+    let primary = ctrl || (is_macos && super_);
+    let word_mod = if is_macos { alt || ctrl } else { ctrl };
+
     if let Some(name) = named {
         return match name {
             "escape" => A::Cancel,
             "enter" => A::Submit,
-            "space" => A::Edit(EditOp::Insert(" ".to_string())),
-            "backspace" if ctrl => A::Edit(EditOp::DeleteWordBack),
+            "space" => {
+                if ctrl || super_ || printable_alt {
+                    return A::None;
+                }
+                if is_macos && alt {
+                    let composed = text_with_all_modifiers
+                        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                        .unwrap_or("\u{00a0}");
+                    return A::Edit(EditOp::Insert(composed.to_string()));
+                }
+                if !is_macos && alt {
+                    return A::None;
+                }
+                A::Edit(EditOp::Insert(" ".to_string()))
+            }
+            "backspace" if is_macos && super_ && !ctrl && !alt => A::Edit(EditOp::DeleteToStart),
+            "backspace" if word_mod => A::Edit(EditOp::DeleteWordBack),
             "backspace" => A::Edit(EditOp::Backspace),
-            "delete" if ctrl => A::Edit(EditOp::DeleteWordForward),
+            "delete" if word_mod => A::Edit(EditOp::DeleteWordForward),
             "delete" => A::Edit(EditOp::Delete),
-            "arrowleft" if ctrl => A::Edit(EditOp::WordLeft { select: shift }),
+            "arrowleft" if is_macos && super_ && !ctrl && !alt => {
+                A::Edit(EditOp::Home { select: shift })
+            }
+            "arrowleft" if word_mod => A::Edit(EditOp::WordLeft { select: shift }),
             "arrowleft" => A::Edit(EditOp::Left { select: shift }),
-            "arrowright" if ctrl => A::Edit(EditOp::WordRight { select: shift }),
+            "arrowright" if is_macos && super_ && !ctrl && !alt => {
+                A::Edit(EditOp::End { select: shift })
+            }
+            "arrowright" if word_mod => A::Edit(EditOp::WordRight { select: shift }),
             "arrowright" => A::Edit(EditOp::Right { select: shift }),
             "home" => A::Edit(EditOp::Home { select: shift }),
             "end" => A::Edit(EditOp::End { select: shift }),
@@ -273,9 +329,9 @@ pub fn map_text_key(
         };
     }
     if let Some(s) = text {
-        // Ctrl shortcuts: copy / cut / paste / select-all. Compared case-folded
-        // so Ctrl+Shift+C (an uppercase 'C') still maps.
-        if ctrl {
+        // Primary shortcuts: copy / cut / paste / select-all. Compared
+        // case-folded so Shift+C (an uppercase 'C') still maps.
+        if primary && !alt {
             return match s.to_ascii_lowercase().as_str() {
                 "c" => A::Copy,
                 "x" => A::Cut,
@@ -284,7 +340,12 @@ pub fn map_text_key(
                 _ => A::None,
             };
         }
-        if !s.is_empty() {
+        // Reject stray shortcut characters when Ctrl/Super is held or when
+        // Alt/Option is configured as Meta (or on non-macOS Alt+<char>).
+        if ctrl || super_ || printable_alt || (!is_macos && alt) {
+            return A::None;
+        }
+        if !s.is_empty() && !s.chars().all(char::is_control) {
             return A::Edit(EditOp::Insert(s.to_string()));
         }
     }
@@ -454,5 +515,232 @@ mod tests {
         let r = apply_text_action(&mut e, TextInputAction::Paste, Some("new"));
         assert!(r.changed);
         assert_eq!(e.text(), "new");
+    }
+
+    #[test]
+    fn macos_overlay_text_key_handles_option_words_cmd_line_nbsp_and_alt_suppression() {
+        // Option+Left/Right/Backspace/Delete -> word editing on macOS.
+        assert_eq!(
+            map_text_key_with_mods(
+                Some("arrowleft"),
+                None,
+                None,
+                false,
+                true,
+                false,
+                false,
+                true,
+                false
+            ),
+            TextInputAction::Edit(EditOp::WordLeft { select: false })
+        );
+        assert_eq!(
+            map_text_key_with_mods(
+                Some("arrowright"),
+                None,
+                None,
+                false,
+                true,
+                false,
+                true,
+                true,
+                false
+            ),
+            TextInputAction::Edit(EditOp::WordRight { select: true })
+        );
+        assert_eq!(
+            map_text_key_with_mods(
+                Some("backspace"),
+                None,
+                None,
+                false,
+                true,
+                false,
+                false,
+                true,
+                false
+            ),
+            TextInputAction::Edit(EditOp::DeleteWordBack)
+        );
+        assert_eq!(
+            map_text_key_with_mods(
+                Some("delete"),
+                None,
+                None,
+                false,
+                true,
+                false,
+                false,
+                true,
+                false
+            ),
+            TextInputAction::Edit(EditOp::DeleteWordForward)
+        );
+
+        // Cmd+Left/Right -> Home/End; Cmd+Backspace -> DeleteToStart.
+        assert_eq!(
+            map_text_key_with_mods(
+                Some("arrowleft"),
+                None,
+                None,
+                false,
+                false,
+                true,
+                false,
+                true,
+                false
+            ),
+            TextInputAction::Edit(EditOp::Home { select: false })
+        );
+        assert_eq!(
+            map_text_key_with_mods(
+                Some("arrowright"),
+                None,
+                None,
+                false,
+                false,
+                true,
+                true,
+                true,
+                false
+            ),
+            TextInputAction::Edit(EditOp::End { select: true })
+        );
+        assert_eq!(
+            map_text_key_with_mods(
+                Some("backspace"),
+                None,
+                None,
+                false,
+                false,
+                true,
+                false,
+                true,
+                false
+            ),
+            TextInputAction::Edit(EditOp::DeleteToStart)
+        );
+
+        // Cmd+C/X/V/A -> clipboard & select-all on macOS.
+        assert_eq!(
+            map_text_key_with_mods(
+                None,
+                Some("x"),
+                None,
+                false,
+                false,
+                true,
+                false,
+                true,
+                false
+            ),
+            TextInputAction::Cut
+        );
+        assert_eq!(
+            map_text_key_with_mods(
+                None,
+                Some("v"),
+                None,
+                false,
+                false,
+                true,
+                false,
+                true,
+                false
+            ),
+            TextInputAction::Paste
+        );
+
+        // Option+Space when NOT Option-as-Alt inserts NBSP from text_with_all_modifiers.
+        assert_eq!(
+            map_text_key_with_mods(
+                Some("space"),
+                Some(" "),
+                Some("\u{00a0}"),
+                false,
+                true,
+                false,
+                false,
+                true,
+                false
+            ),
+            TextInputAction::Edit(EditOp::Insert("\u{00a0}".to_string()))
+        );
+        // Cmd+Space / Ctrl+Space / printable_alt+Space must NOT insert spaces.
+        assert_eq!(
+            map_text_key_with_mods(
+                Some("space"),
+                Some(" "),
+                Some(" "),
+                false,
+                false,
+                true,
+                false,
+                true,
+                false
+            ),
+            TextInputAction::None
+        );
+        assert_eq!(
+            map_text_key_with_mods(
+                Some("space"),
+                Some(" "),
+                Some(" "),
+                false,
+                true,
+                false,
+                false,
+                true,
+                true
+            ),
+            TextInputAction::None
+        );
+
+        // Composed Option char inserts when printable_alt=false; Option-as-Alt
+        // active side does NOT insert stray ASCII into overlays.
+        assert_eq!(
+            map_text_key_with_mods(
+                None,
+                Some("∫"),
+                Some("∫"),
+                false,
+                true,
+                false,
+                false,
+                true,
+                false
+            ),
+            TextInputAction::Edit(EditOp::Insert("∫".to_string()))
+        );
+        assert_eq!(
+            map_text_key_with_mods(
+                None,
+                Some("b"),
+                Some("b"),
+                false,
+                true,
+                false,
+                false,
+                true,
+                true
+            ),
+            TextInputAction::None
+        );
+
+        // Non-macOS Alt+<char> must never insert stray text.
+        assert_eq!(
+            map_text_key_with_mods(
+                None,
+                Some("b"),
+                None,
+                false,
+                true,
+                false,
+                false,
+                false,
+                true
+            ),
+            TextInputAction::None
+        );
     }
 }

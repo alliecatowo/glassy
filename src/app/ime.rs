@@ -21,7 +21,7 @@
 /// In-progress IME composition. `None` on [`App::preedit`] means no active
 /// composition; `Some` carries the text winit is currently composing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Preedit {
+pub struct Preedit {
     /// The composition string as reported by the IME. May be empty between a
     /// clear and the following commit.
     pub text: String,
@@ -34,14 +34,14 @@ pub(crate) struct Preedit {
 
 impl Preedit {
     /// True when there is nothing to display (no glyphs in the composition).
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
 
     /// Number of terminal columns the composition occupies, using the unicode
     /// display width of each char (wide CJK counts as 2). At least 1 when the
     /// text is non-empty so the underline is always visible.
-    pub(crate) fn display_cols(&self) -> usize {
+    pub fn display_cols(&self) -> usize {
         let w: usize = self.text.chars().map(char_cols).sum();
         w
     }
@@ -98,7 +98,7 @@ fn is_wide(cp: u32) -> bool {
 /// Returns the new state: `None` once the composition is cleared (empty text),
 /// otherwise `Some` with the live composition. Kept as a free function (rather
 /// than a method on `App`) so it can be unit-tested without a window/renderer.
-pub(crate) fn on_preedit(text: String, cursor: Option<(usize, usize)>) -> Option<Preedit> {
+pub fn on_preedit(text: String, cursor: Option<(usize, usize)>) -> Option<Preedit> {
     if text.is_empty() {
         // winit sends an empty Preedit to clear the composition (right before a
         // Commit, or when the IME is dismissed). Drop the overlay entirely.
@@ -108,6 +108,43 @@ pub(crate) fn on_preedit(text: String, cursor: Option<(usize, usize)>) -> Option
     }
 }
 
+/// How an incoming `Ime::Preedit` should be handled given the active overlay.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ImePreeditRoute {
+    /// Display preedit at the focused terminal cursor.
+    Terminal,
+    /// Track preedit for the active overlay text field (never bleed onto the
+    /// hidden terminal grid).
+    OverlayText(super::OverlayTextTarget),
+    /// Reject/clear preedit because a non-text modal owns focus.
+    Suppress,
+}
+
+/// Route `Ime::Preedit` against [`super::ActiveOverlay`]. Non-text modals
+/// (`ConfirmClose`, `Help`, `Hints`, `ViMode`, non-field `Settings`) must
+/// suppress preedit rather than painting it over the terminal behind them.
+pub fn route_ime_preedit(overlay: super::ActiveOverlay) -> ImePreeditRoute {
+    match super::route_ime_commit(overlay) {
+        super::ImeCommitRoute::Pty => ImePreeditRoute::Terminal,
+        super::ImeCommitRoute::OverlayText(target) => ImePreeditRoute::OverlayText(target),
+        super::ImeCommitRoute::Suppress => ImePreeditRoute::Suppress,
+    }
+}
+
+/// Gracefully cancel any in-progress IME preedit slot, returning `true` if a
+/// composition was active and cleared.
+pub fn cancel_preedit(slot: &mut Option<Preedit>) -> bool {
+    slot.take().is_some()
+}
+
+/// Pure decision for pressing `Escape` while `slot` holds an active IME
+/// composition: clears the preedit and returns `true` (consuming `Escape` so
+/// it neither leaks `0x1b` to the PTY nor dismisses an open overlay). Returns
+/// `false` when no composition is active so `Escape` behaves normally.
+pub fn cancel_ime_on_escape(slot: &mut Option<Preedit>) -> bool {
+    cancel_preedit(slot)
+}
+
 use super::App;
 use crate::renderer::{Decorations, UnderlineStyle};
 use alacritty_terminal::grid::Scroll;
@@ -115,6 +152,30 @@ use winit::event::Ime;
 use winit::event_loop::ActiveEventLoop;
 
 impl App {
+    /// Cancel any in-progress IME / dead-key composition cleanly: drops
+    /// `self.preedit`, resets OS marked text via `set_ime_allowed(false/true)`
+    /// (clearing `WinitView::marked_text` on macOS without synthesizing a
+    /// spurious commit), and triggers a single redraw if an overlay was visible.
+    pub(crate) fn cancel_ime_composition(&mut self, event_loop: Option<&ActiveEventLoop>) -> bool {
+        let had_preedit = cancel_preedit(&mut self.preedit);
+        if had_preedit {
+            if let Some(window) = self.window.as_ref() {
+                window.set_ime_allowed(false);
+                window.set_ime_allowed(true);
+            }
+            self.force_full_redraw = true;
+            if let Some(el) = event_loop {
+                self.mark_dirty(el);
+            } else {
+                self.dirty = true;
+                if let Some(w) = self.window.as_ref() {
+                    w.request_redraw();
+                }
+            }
+        }
+        had_preedit
+    }
+
     /// Dispatch a winit `Ime` sub-event (the composition state machine):
     ///
     /// - `Enabled`  — a session starts; clear stale preedit, anchor the candidate
@@ -123,7 +184,8 @@ impl App {
     ///   overlay; nothing is sent to the PTY yet) and re-anchor the candidate
     ///   window. A no-op repaint is skipped when the composition is unchanged.
     /// - `Commit`   — the composition resolved: drop the overlay, reset blink/
-    ///   selection, snap to the prompt, and write the finished bytes to the PTY.
+    ///   selection, snap to the prompt, and write the finished bytes to the PTY
+    ///   or active overlay text field.
     /// - `Disabled` — the session ended; drop any lingering overlay.
     ///
     /// Idle-safe: only marks the frame dirty (and forces the one overlay-row
@@ -131,12 +193,20 @@ impl App {
     pub(crate) fn handle_ime(&mut self, ime: Ime, event_loop: &ActiveEventLoop) {
         match ime {
             Ime::Enabled => {
-                self.preedit = None;
+                let had_preedit = cancel_preedit(&mut self.preedit);
                 self.update_ime_cursor_area();
+                if had_preedit {
+                    self.force_full_redraw = true;
+                }
                 self.mark_dirty(event_loop);
             }
             Ime::Preedit(text, cursor) => {
-                let next = on_preedit(text, cursor);
+                let next = match route_ime_preedit(self.active_overlay()) {
+                    ImePreeditRoute::Suppress => None,
+                    ImePreeditRoute::Terminal | ImePreeditRoute::OverlayText(_) => {
+                        on_preedit(text, cursor)
+                    }
+                };
                 if next != self.preedit {
                     self.preedit = next;
                     self.reset_blink();
@@ -148,15 +218,51 @@ impl App {
                 }
             }
             Ime::Commit(text) => {
+                // Empty Commit acts as a graceful composition cancel: drop any
+                // active preedit without clearing terminal selection, scrolling,
+                // or mutating an overlay text buffer.
+                let had_preedit = cancel_preedit(&mut self.preedit);
+                if text.is_empty() {
+                    if had_preedit {
+                        self.force_full_redraw = true;
+                        self.mark_dirty(event_loop);
+                    }
+                    return;
+                }
+                // Committed text (dead keys like Option+e -> é, CJK IME, emoji
+                // picker) must go to an active overlay text field when one owns
+                // focus — never leak into the hidden terminal behind an overlay.
+                match super::route_ime_commit(self.active_overlay()) {
+                    super::ImeCommitRoute::OverlayText(target) => {
+                        self.apply_overlay_text_action(
+                            target,
+                            crate::gui::TextInputAction::Edit(crate::gui::EditOp::Insert(text)),
+                            None,
+                            event_loop,
+                        );
+                        if had_preedit {
+                            self.force_full_redraw = true;
+                        }
+                        return;
+                    }
+                    super::ImeCommitRoute::Suppress => {
+                        if had_preedit {
+                            self.force_full_redraw = true;
+                            self.mark_dirty(event_loop);
+                        }
+                        return;
+                    }
+                    super::ImeCommitRoute::Pty => {}
+                }
                 // Committed text is input like any keystroke: reset blink, drop the
                 // selection, snap to the prompt, repaint even if the child is quiet.
-                let had_preedit = self.preedit.take().is_some();
                 self.reset_blink();
                 self.clear_selection();
                 if let Some(pty) = &self.pty {
                     pty.term.lock().scroll_display(Scroll::Bottom);
-                    pty.write(text.into_bytes());
+                    self.write_input(text.into_bytes());
                 }
+                self.power_on_keystroke(event_loop);
                 if had_preedit {
                     // The vacated overlay rows must be rebuilt.
                     self.force_full_redraw = true;
@@ -164,8 +270,7 @@ impl App {
                 self.mark_dirty(event_loop);
             }
             Ime::Disabled => {
-                let had_preedit = self.preedit.take().is_some();
-                if had_preedit {
+                if cancel_preedit(&mut self.preedit) {
                     self.force_full_redraw = true;
                     self.mark_dirty(event_loop);
                 }
@@ -387,5 +492,63 @@ mod tests {
         assert_eq!(p.cursor, None);
         // The renderer treats None as "caret at end of text".
         assert_eq!(p.text.len(), p.text.len()); // sanity
+    }
+
+    #[test]
+    fn ime_escape_and_transition_cancel_clears_preedit_gracefully() {
+        let mut slot = on_preedit("´".to_string(), Some((0, 2)));
+        assert!(slot.is_some());
+
+        // First Escape consumes the key and clears the active composition.
+        assert!(cancel_ime_on_escape(&mut slot));
+        assert!(slot.is_none());
+
+        // Subsequent Escape (no composition active) returns false so normal
+        // Escape handling (PTY 0x1b or closing overlay) resumes cleanly.
+        assert!(!cancel_ime_on_escape(&mut slot));
+
+        // Transition cancel (focus loss, tab switch, overlay close, Ime::Disabled).
+        slot = on_preedit("にほん".to_string(), Some((0, 9)));
+        assert!(cancel_preedit(&mut slot));
+        assert!(slot.is_none());
+        assert!(!cancel_preedit(&mut slot));
+    }
+
+    #[test]
+    fn ime_preedit_routes_to_terminal_or_text_overlays_and_suppresses_non_text_modals() {
+        use super::super::{ActiveOverlay, OverlayTextTarget};
+        assert_eq!(
+            route_ime_preedit(ActiveOverlay::None),
+            ImePreeditRoute::Terminal
+        );
+        assert_eq!(
+            route_ime_preedit(ActiveOverlay::Search),
+            ImePreeditRoute::OverlayText(OverlayTextTarget::Search)
+        );
+        assert_eq!(
+            route_ime_preedit(ActiveOverlay::Palette),
+            ImePreeditRoute::OverlayText(OverlayTextTarget::Palette)
+        );
+        assert_eq!(
+            route_ime_preedit(ActiveOverlay::TabRename),
+            ImePreeditRoute::OverlayText(OverlayTextTarget::TabRename)
+        );
+        assert_eq!(
+            route_ime_preedit(ActiveOverlay::Settings {
+                has_text_field: true
+            }),
+            ImePreeditRoute::OverlayText(OverlayTextTarget::SettingsField)
+        );
+        for non_text in [
+            ActiveOverlay::ConfirmClose,
+            ActiveOverlay::Help,
+            ActiveOverlay::Hints,
+            ActiveOverlay::ViMode,
+            ActiveOverlay::Settings {
+                has_text_field: false,
+            },
+        ] {
+            assert_eq!(route_ime_preedit(non_text), ImePreeditRoute::Suppress);
+        }
     }
 }

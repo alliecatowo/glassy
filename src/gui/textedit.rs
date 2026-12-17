@@ -23,6 +23,9 @@ pub enum EditOp {
     DeleteWordBack,
     /// Delete the word after the caret (or the selection).
     DeleteWordForward,
+    /// Delete from the start of the line up to the caret (or the selection) —
+    /// standard macOS `Cmd+Backspace` in single-line text fields.
+    DeleteToStart,
     /// Move caret left one char. `select` extends the selection.
     Left { select: bool },
     /// Move caret right one char. `select` extends the selection.
@@ -326,6 +329,18 @@ impl TextEdit {
                 let to = self.word_delete_end(self.caret);
                 if to > self.caret {
                     self.chars.drain(self.caret..to);
+                    true
+                } else {
+                    false
+                }
+            }
+            EditOp::DeleteToStart => {
+                if self.delete_selection() {
+                    return true;
+                }
+                if self.caret > 0 {
+                    self.chars.drain(0..self.caret);
+                    self.caret = 0;
                     true
                 } else {
                     false
@@ -643,5 +658,22 @@ mod tests {
         e.scroll = 0;
         e.place_caret(2, false);
         assert_eq!(e.ensure_caret_visible(4), 0);
+    }
+
+    #[test]
+    fn delete_to_start_clears_prefix_or_selection() {
+        let mut e = TextEdit::new("hello world");
+        e.place_caret(6, false);
+        assert!(e.apply(EditOp::DeleteToStart));
+        assert_eq!(e.text(), "world");
+        assert_eq!(e.caret(), 0);
+        // At column 0 with no selection, DeleteToStart is a no-op.
+        assert!(!e.apply(EditOp::DeleteToStart));
+
+        // With a selection, DeleteToStart deletes only the selection.
+        let mut e2 = TextEdit::new("hello world");
+        e2.select_range(6, 11);
+        assert!(e2.apply(EditOp::DeleteToStart));
+        assert_eq!(e2.text(), "hello ");
     }
 }

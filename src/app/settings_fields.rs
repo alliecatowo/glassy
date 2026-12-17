@@ -5,6 +5,29 @@
 
 use super::*;
 
+/// Whether a keypress while a Settings text field has focus should fall through
+/// to the form-level key handler (`handle_settings_key`). Only unmodified
+/// focus-navigation / submit / cancel keys (`Tab`, `Shift+Tab`, `ArrowUp`,
+/// `ArrowDown`, `Enter`, `Escape`) fall through; suppressed modified chords
+/// such as `Ctrl+Space` (IME switcher), `Cmd+Space`, `Option+Space`, `Cmd+-`,
+/// or `Cmd+=` are consumed by the field so they never trigger form activation
+/// or save `glassy.conf`.
+pub(crate) fn settings_field_allows_form_fallthrough(key: &Key, mods: ModifiersState) -> bool {
+    if mods.control_key() || mods.alt_key() || mods.super_key() {
+        return false;
+    }
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::Tab
+                | NamedKey::ArrowUp
+                | NamedKey::ArrowDown
+                | NamedKey::Enter
+                | NamedKey::Escape
+        )
+    )
+}
+
 impl App {
     /// True when the focused settings control is one of the editable text fields
     /// (Word seps / Font features). The settings key handler routes keypresses to
@@ -39,24 +62,27 @@ impl App {
     pub(crate) fn handle_settings_field_key(
         &mut self,
         key: &Key,
+        text_with_all_modifiers: Option<&str>,
         event_loop: &ActiveEventLoop,
     ) -> bool {
-        let Some(field) = self.settings_editing_field() else {
+        if self.settings_editing_field().is_none() {
             return false;
-        };
-        let ctrl = self.mods.control_key();
-        let shift = self.mods.shift_key();
-        let (named, text) = super::settings::key_to_text_parts(key);
-        let action = gui::map_text_key(named.as_deref(), text.as_deref(), ctrl, shift);
-        // Submit/Cancel/Tab navigation stay with the form-level handler.
+        }
+        if settings_field_allows_form_fallthrough(key, self.mods) {
+            return false;
+        }
+        let action = self.map_overlay_text_key(key, text_with_all_modifiers);
         if matches!(
             action,
             gui::TextInputAction::Submit | gui::TextInputAction::Cancel
         ) {
             return false;
         }
-        if matches!(key, Key::Named(NamedKey::Tab)) {
-            return false;
+        // Consume suppressed modified chords (e.g. Ctrl+Space, Cmd+Space,
+        // Option+Space, Cmd+-/=, Alt+<char>) without falling through to
+        // `handle_settings_key` or dirtying `settings_saved`.
+        if matches!(action, gui::TextInputAction::None) {
+            return true;
         }
         // Paste text must be fetched before borrowing the field (the model can't
         // reach the OS clipboard); for non-paste actions this is a cheap None.
@@ -64,6 +90,20 @@ impl App {
             self.clipboard_text()
         } else {
             None
+        };
+        self.apply_settings_field_text_action(action, paste_text.as_deref(), event_loop)
+    }
+
+    /// Apply a text/clipboard edit action directly to the currently focused
+    /// settings text field (shared by keyboard input, macOS Edit menu, and IME).
+    pub(crate) fn apply_settings_field_text_action(
+        &mut self,
+        action: gui::TextInputAction,
+        paste_text: Option<&str>,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
+        let Some(field) = self.settings_editing_field() else {
+            return false;
         };
         let edit = if field == gui::id("settings/word_separator") {
             &mut self.settings_word_sep
@@ -94,7 +134,7 @@ impl App {
         } else {
             &mut self.settings_font_feat
         };
-        let res = gui::apply_text_action(edit, action, paste_text.as_deref());
+        let res = gui::apply_text_action(edit, action, paste_text);
         // Service any copy/cut clipboard request (the field borrow has ended).
         match &res.clip {
             gui::ClipReq::Copy(s) | gui::ClipReq::Cut(s) => self.copy_text_to_clipboard(s),
@@ -105,8 +145,8 @@ impl App {
         }
         if res.changed {
             self.commit_settings_field(field);
+            self.settings_saved = false;
         }
-        self.settings_saved = false;
         self.force_full_redraw = true;
         self.mark_dirty(event_loop);
         true
@@ -118,39 +158,7 @@ impl App {
     fn commit_settings_field(&mut self, field: gui::WidgetId) {
         if field == gui::id("settings/word_separator") {
             self.config.word_separator = self.settings_word_sep.text();
-            let escape_chars = crate::pty::merge_word_separators(
-                alacritty_terminal::term::SEMANTIC_ESCAPE_CHARS,
-                &self.config.word_separator,
-            );
-            // Push the merged semantic-escape chars to every live PTY so
-            // double-click word selection honours the new setting immediately.
-            let push = |pty: &crate::pty::Pty, escape: &str| {
-                use alacritty_terminal::term::Config as TermConfig;
-                let scrollback = pty.term.lock().grid().history_size();
-                pty.term.lock().set_options(TermConfig {
-                    scrolling_history: scrollback,
-                    semantic_escape_chars: escape.to_owned(),
-                    // Spread the shared base (NOT TermConfig::default()) so this
-                    // word-separator push can't silently disable kitty_keyboard.
-                    ..crate::pty::term_config_base()
-                });
-            };
-            if let Some(pty) = self.pty.as_ref() {
-                push(pty, &escape_chars);
-            }
-            if let Some(g) = self.panes.as_ref() {
-                for pty in g.others.values() {
-                    push(pty, &escape_chars);
-                }
-            }
-            for s in &self.background {
-                push(&s.pty, &escape_chars);
-                if let Some(g) = s.panes.as_ref() {
-                    for pty in g.others.values() {
-                        push(pty, &escape_chars);
-                    }
-                }
-            }
+            self.sync_pty_term_options();
         } else if field == gui::id("settings/font_features") {
             let text = self.settings_font_feat.text();
             self.config.font_features = text.split_whitespace().map(|s| s.to_string()).collect();

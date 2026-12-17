@@ -59,6 +59,11 @@ impl App {
     /// Open (or focus) the find bar. Seeds it from the current selection when one
     /// exists, so "select a word, Ctrl+Shift+F" pre-fills the obvious query.
     pub(crate) fn open_search(&mut self, event_loop: &ActiveEventLoop) {
+        self.cancel_ime_composition(Some(event_loop));
+        self.dismiss_chrome_menus();
+        self.tab_rename = None;
+        self.palette = None;
+        self.hints = None;
         if self.search.is_none() {
             let mut st = SearchState::new();
             // Pre-fill from a single-line selection (a common "find this" gesture).
@@ -82,6 +87,7 @@ impl App {
     /// jumped to a match) is left intact.
     pub(crate) fn close_search(&mut self, event_loop: &ActiveEventLoop) {
         if self.search.take().is_some() {
+            self.cancel_ime_composition(Some(event_loop));
             self.force_full_redraw = true;
             self.mark_dirty(event_loop);
         }
@@ -91,14 +97,17 @@ impl App {
     /// consumed (it never reaches the child while the bar is up). Esc closes;
     /// Enter / Shift+Enter jump next / prev; Backspace edits; printable text is
     /// appended to the query.
-    pub(crate) fn handle_search_key(&mut self, key: &Key, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn handle_search_key(
+        &mut self,
+        key: &Key,
+        text_with_all_modifiers: Option<&str>,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
         if self.search.is_none() {
             return false;
         }
-        let ctrl = self.mods.control_key();
         let shift = self.mods.shift_key();
-        let (named, text) = super::settings::key_to_text_parts(key);
-        let action = gui::map_text_key(named.as_deref(), text.as_deref(), ctrl, shift);
+        let action = self.map_overlay_text_key(key, text_with_all_modifiers);
         match action {
             // Esc closes the bar; Enter jumps to the next/prev match (Shift = prev).
             gui::TextInputAction::Cancel => {
@@ -122,10 +131,21 @@ impl App {
         } else {
             None
         };
+        self.apply_search_text_action(action, paste_text.as_deref(), event_loop)
+    }
+
+    /// Apply a text/clipboard edit action directly to the open find-bar field
+    /// (shared by keyboard input, macOS Edit menu equivalents, and IME commits).
+    pub(crate) fn apply_search_text_action(
+        &mut self,
+        action: gui::TextInputAction,
+        paste_text: Option<&str>,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
         let Some(st) = self.search.as_mut() else {
             return false;
         };
-        let res = gui::apply_text_action(&mut st.edit, action, paste_text.as_deref());
+        let res = gui::apply_text_action(&mut st.edit, action, paste_text);
         match &res.clip {
             gui::ClipReq::Copy(s) | gui::ClipReq::Cut(s) => {
                 let owned = s.clone();

@@ -27,7 +27,10 @@ use winit::window::{Window, WindowId};
 use crate::bell::{self, AudioBell};
 use crate::color;
 use crate::gui;
-use crate::input::{KittyFlags, ModifyOtherKeys, MouseReport, encode_key_parts, encode_mouse};
+use crate::input::{
+    KittyFlags, MacosOptionAsAlt, ModifyOtherKeys, MouseReport, OptionKeyContext,
+    encode_key_parts_with_option, encode_mouse,
+};
 use crate::pane;
 use crate::pty::{Pty, UserEvent};
 use crate::renderer::{
@@ -36,8 +39,15 @@ use crate::renderer::{
 
 pub use command_blocks::chrome_enabled as command_blocks_chrome_enabled;
 pub use helpers::build_grapheme;
+pub use ime::{
+    ImePreeditRoute, Preedit, cancel_ime_on_escape, cancel_preedit, on_preedit, route_ime_preedit,
+};
 pub use input::selection_to_html;
-pub use keys::chord_from_event;
+pub use keys::{
+    ActiveOverlay, ImeCommitRoute, MAC_MENU_SHORTCUTS, MenuRoute, OverlayEditAction,
+    OverlayTextTarget, apply_overlay_edit_action, chord_from_event, is_modifier_only_key,
+    route_ime_commit, route_menu_action, route_menu_cut,
+};
 pub use selection::{PlainLink, scan_plain_links};
 
 mod chrome;
@@ -373,6 +383,10 @@ pub struct Config {
     /// takes effect. Default 900 (15 min). Config key
     /// `scrollback_background_idle_secs`.
     pub scrollback_background_idle_secs: u64,
+    /// How macOS Option keys are interpreted for printable input: `none`
+    /// (default: both compose characters), `left`, `right`, or `both`.
+    /// Config key `macos_option_as_alt`. Ignored on non-macOS platforms.
+    pub macos_option_as_alt: MacosOptionAsAlt,
 }
 
 /// Configurable segments for the status bar (config key `status_bar_segments`).
@@ -718,11 +732,12 @@ pub struct App {
     /// is `active_cwd`). Keyed by pane id; persisted so each split pane restores in
     /// its own directory.
     active_pane_cwds: std::collections::HashMap<usize, std::path::PathBuf>,
-    /// Inline tab-rename editor: `Some((pos, edit))` while a tab chip at stable
-    /// position `pos` is being renamed; `edit` is the in-progress editable text
-    /// model (caret / selection / word-jump / clipboard, shared with every other
-    /// glassy field via [`gui::TextEdit`]). Enter commits, Esc cancels. `None`
-    /// when not renaming.
+    /// Inline tab-rename editor: `Some((tab_id, edit))` while the tab with
+    /// stable session id `tab_id` is being renamed; `edit` is the in-progress
+    /// editable text model (caret / selection / word-jump / clipboard, shared
+    /// with every other glassy field via [`gui::TextEdit`]). Storing the stable
+    /// tab id (not positional index) prevents index drift when tabs reorder or
+    /// close during a rename. Enter commits, Esc cancels. `None` when inactive.
     tab_rename: Option<(usize, gui::TextEdit)>,
     /// Last tab-chip click `(pos, time)`, for double-click rename detection. A
     /// second click on the same chip within the multi-click window opens the
@@ -747,6 +762,11 @@ pub struct App {
     base_font_px: Option<f32>,
 
     mods: ModifiersState,
+    /// Left / right Option (Alt) key states tracked from
+    /// `WindowEvent::ModifiersChanged` so macOS `macos_option_as_alt = left | right`
+    /// knows which Option key is held.
+    lalt_pressed: bool,
+    ralt_pressed: bool,
     focused: bool,
     /// While a tab chip is held, its current stable position — set on press,
     /// updated as the pointer drags it over other slots (reorders `tab_order`),

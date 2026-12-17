@@ -349,6 +349,8 @@ pub(super) struct RawConfig {
     /// Show a lightweight header for a single, unsplit pane too (not just
     /// splits). Default false.
     pub pane_headers_single: Option<bool>,
+    /// macOS Option-as-Alt policy: `none` (default) | `left` | `right` | `both`.
+    pub macos_option_as_alt: Option<String>,
 }
 
 impl RawConfig {
@@ -556,6 +558,11 @@ impl RawConfig {
             scrollback_background_idle_secs: self
                 .scrollback_background_idle_secs
                 .unwrap_or(DEFAULT_SCROLLBACK_BACKGROUND_IDLE_SECS),
+            macos_option_as_alt: self
+                .macos_option_as_alt
+                .as_deref()
+                .and_then(crate::input::MacosOptionAsAlt::parse)
+                .unwrap_or_default(),
         };
 
         // Resolve + validate the w15 scrollback-background policy at parse time,
@@ -1673,6 +1680,14 @@ pub(super) fn apply_kv(key: &str, value: &str, raw: &mut RawConfig) -> Result<()
         }
         "pane_headers_single" => {
             raw.pane_headers_single = Some(parse_bool(value, "pane_headers_single")?);
+        }
+        "macos_option_as_alt" => {
+            let parsed = crate::input::MacosOptionAsAlt::parse(value).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "macos_option_as_alt must be none, left, right, or both (or false/true); got '{value}'"
+                )
+            })?;
+            raw.macos_option_as_alt = Some(parsed.as_str().to_string());
         }
         other => {
             log::warn!("glassy: ignoring unknown config key '{other}'");

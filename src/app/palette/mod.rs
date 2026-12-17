@@ -552,6 +552,11 @@ impl App {
     /// Open the command palette (or no-op if already open). Builds the registry,
     /// resets the query, and shows the full list.
     pub(crate) fn open_palette(&mut self, event_loop: &ActiveEventLoop) {
+        self.cancel_ime_composition(Some(event_loop));
+        self.dismiss_chrome_menus();
+        self.tab_rename = None;
+        self.search = None;
+        self.hints = None;
         if self.palette.is_none() {
             let all = self.palette_registry();
             // Exclude the reserved run-command-scratchpad slot (always the last
@@ -573,6 +578,7 @@ impl App {
     /// Close the palette.
     pub(crate) fn close_palette(&mut self, event_loop: &ActiveEventLoop) {
         if self.palette.take().is_some() {
+            self.cancel_ime_composition(Some(event_loop));
             self.force_full_redraw = true;
             self.mark_dirty(event_loop);
         }
@@ -627,7 +633,12 @@ impl App {
     }
 
     /// Handle a keypress while the palette is open. Returns `true` if consumed.
-    pub(crate) fn handle_palette_key(&mut self, key: &Key, event_loop: &ActiveEventLoop) -> bool {
+    pub(crate) fn handle_palette_key(
+        &mut self,
+        key: &Key,
+        text_with_all_modifiers: Option<&str>,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
         if self.palette.is_none() {
             return false;
         }
@@ -656,10 +667,7 @@ impl App {
             }
             _ => {}
         }
-        let ctrl = self.mods.control_key();
-        let shift = self.mods.shift_key();
-        let (named, text) = super::settings::key_to_text_parts(key);
-        let action = gui::map_text_key(named.as_deref(), text.as_deref(), ctrl, shift);
+        let action = self.map_overlay_text_key(key, text_with_all_modifiers);
         match action {
             // Esc closes; Enter activates the selected command.
             gui::TextInputAction::Cancel => {
@@ -678,10 +686,21 @@ impl App {
         } else {
             None
         };
+        self.apply_palette_text_action(action, paste_text.as_deref(), event_loop)
+    }
+
+    /// Apply a text/clipboard edit action directly to the open command-palette
+    /// query field (shared by keyboard input, macOS Edit menu, and IME commits).
+    pub(crate) fn apply_palette_text_action(
+        &mut self,
+        action: gui::TextInputAction,
+        paste_text: Option<&str>,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
         let Some(p) = self.palette.as_mut() else {
             return false;
         };
-        let res = gui::apply_text_action(&mut p.edit, action, paste_text.as_deref());
+        let res = gui::apply_text_action(&mut p.edit, action, paste_text);
         if res.changed {
             p.sel = 0;
         }
@@ -794,12 +813,10 @@ impl App {
                 self.mark_dirty(event_loop);
             }
             OpenHelp => {
-                self.help_open = true;
-                self.force_full_redraw = true;
+                self.open_help(event_loop);
                 // See OpenSettings: the activating release lands outside the help
                 // panel; guard it so the overlay survives its own opening gesture.
                 self.overlay_opened_by_press = true;
-                self.mark_dirty(event_loop);
             }
             OpenSearch => self.open_search(event_loop),
             Copy => {

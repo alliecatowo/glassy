@@ -323,10 +323,15 @@ pub(super) fn dispatch(
             // Repaint so any now-solid (formerly mid-blink-off) cells show.
         }
         UserEvent::MenuAction(action) => {
-            // A macOS global menu-bar item was clicked: run it through the exact
-            // same dispatch as the equivalent keychord, so the menu and the
-            // keyboard can never diverge. `run_key_action` marks dirty itself.
-            app.run_key_action(action, event_loop);
+            // A macOS global menu-bar item (or its AppKit ⌘ key-equivalent) fired.
+            // Route through `handle_menu_action` so active overlays (Find, Palette,
+            // Tab Rename, Settings, Help, Hints, ConfirmClose, ViMode) receive or
+            // intercept the command instead of leaking it into the hidden terminal.
+            app.handle_menu_action(action, event_loop);
+            return;
+        }
+        UserEvent::MenuCut => {
+            app.handle_menu_cut(event_loop);
             return;
         }
     }

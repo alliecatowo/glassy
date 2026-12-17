@@ -7,6 +7,238 @@
 use super::*;
 use crate::config::{Chord, KeyAction};
 
+/// The highest-priority interactive overlay currently owning keyboard, AppKit
+/// menu, and IME commit focus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ActiveOverlay {
+    None,
+    ConfirmClose,
+    Help,
+    Settings { has_text_field: bool },
+    Palette,
+    Search,
+    Hints,
+    TabRename,
+    ViMode,
+}
+
+/// Which overlay text field should receive an edit/clipboard/IME operation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OverlayTextTarget {
+    TabRename,
+    Palette,
+    Search,
+    SettingsField,
+}
+
+/// Edit action routed from the macOS Edit menu (`Cut` / `Copy` / `Paste` /
+/// `SelectAll`) into an active overlay's [`gui::TextEdit`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OverlayEditAction {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// How an incoming AppKit [`UserEvent::MenuAction`] (or `MenuCut`) should be
+/// dispatched given the currently active [`ActiveOverlay`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MenuRoute {
+    /// Forward to normal terminal `App::run_key_action`.
+    Forward,
+    /// Apply a clipboard / selection edit to the active overlay's text field.
+    OverlayEdit(OverlayTextTarget, OverlayEditAction),
+    /// Toggle-close the active overlay (e.g. `Cmd+,` while Settings is open,
+    /// `Cmd+F` while Find is open, `Cmd+Shift+P` while Palette is open,
+    /// `Cmd+?` while Help is open, or ViMode toggle).
+    ToggleCloseOverlay,
+    /// Consume and ignore the menu action because a modal overlay owns focus
+    /// (prevents hidden PTY paste, tab/pane mutation, or closing behind a modal).
+    Suppress,
+}
+
+/// How an incoming `Ime::Commit` should be dispatched given [`ActiveOverlay`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ImeCommitRoute {
+    /// Write committed text to the active PTY.
+    Pty,
+    /// Insert committed text into the active overlay's text field.
+    OverlayText(OverlayTextTarget),
+    /// Consume committed text without leaking it into the hidden PTY.
+    Suppress,
+}
+
+/// Declarative list of every macOS AppKit `NSMenuItem` `keyEquivalent`
+/// installed by `mac_menu::install_menu_bar` paired with its [`KeyAction`].
+/// Kept cross-platform so tests on both macOS and Linux assert zero conflicts
+/// between AppKit menu equivalents and `default_keymap(Platform::Mac)`.
+pub const MAC_MENU_SHORTCUTS: &[(&str, KeyAction)] = &[
+    (",", KeyAction::Settings),
+    ("t", KeyAction::NewTab),
+    ("d", KeyAction::SplitVertical),
+    ("D", KeyAction::SplitHorizontal),
+    ("w", KeyAction::ClosePane),
+    ("c", KeyAction::Copy),
+    ("v", KeyAction::Paste),
+    ("a", KeyAction::SelectAll),
+    ("f", KeyAction::Search),
+    ("P", KeyAction::CommandPalette),
+    ("=", KeyAction::FontIncrease),
+    ("-", KeyAction::FontDecrease),
+    ("0", KeyAction::FontReset),
+    ("?", KeyAction::Help),
+    ("{", KeyAction::MoveTabLeft),
+    ("}", KeyAction::MoveTabRight),
+];
+
+/// Route an AppKit `NSMenu` [`KeyAction`] against the active overlay so macOS
+/// menu key equivalents (`⌘C`, `⌘V`, `⌘A`, `⌘F`, `⇧⌘P`, `⌘,`, `⌘W`, `⌘T`, …)
+/// never leak into the hidden terminal behind an open overlay.
+pub fn route_menu_action(action: KeyAction, overlay: ActiveOverlay) -> MenuRoute {
+    use ActiveOverlay as O;
+    use KeyAction as A;
+    use MenuRoute as R;
+    use OverlayEditAction as E;
+    use OverlayTextTarget as T;
+
+    // Window-level fullscreen / maximize shortcuts always work regardless of overlays.
+    if matches!(action, A::ToggleFullscreen | A::ToggleMaximize) {
+        return R::Forward;
+    }
+
+    match overlay {
+        O::None => R::Forward,
+        O::ConfirmClose => R::Suppress,
+        O::TabRename => match action {
+            A::Copy => R::OverlayEdit(T::TabRename, E::Copy),
+            A::Paste => R::OverlayEdit(T::TabRename, E::Paste),
+            A::SelectAll => R::OverlayEdit(T::TabRename, E::SelectAll),
+            _ => R::Suppress,
+        },
+        O::Palette => match action {
+            A::Copy => R::OverlayEdit(T::Palette, E::Copy),
+            A::Paste => R::OverlayEdit(T::Palette, E::Paste),
+            A::SelectAll => R::OverlayEdit(T::Palette, E::SelectAll),
+            A::CommandPalette => R::ToggleCloseOverlay,
+            _ => R::Suppress,
+        },
+        O::Search => match action {
+            A::Copy => R::OverlayEdit(T::Search, E::Copy),
+            A::Paste => R::OverlayEdit(T::Search, E::Paste),
+            A::SelectAll => R::OverlayEdit(T::Search, E::SelectAll),
+            A::Search => R::ToggleCloseOverlay,
+            _ => R::Suppress,
+        },
+        O::Settings { has_text_field } => match action {
+            A::Settings => R::ToggleCloseOverlay,
+            A::Copy if has_text_field => R::OverlayEdit(T::SettingsField, E::Copy),
+            A::Paste if has_text_field => R::OverlayEdit(T::SettingsField, E::Paste),
+            A::SelectAll if has_text_field => R::OverlayEdit(T::SettingsField, E::SelectAll),
+            _ => R::Suppress,
+        },
+        O::Help => match action {
+            A::Help => R::ToggleCloseOverlay,
+            _ => R::Suppress,
+        },
+        O::Hints => match action {
+            A::Hints => R::ToggleCloseOverlay,
+            _ => R::Suppress,
+        },
+        O::ViMode => match action {
+            A::ViMode => R::ToggleCloseOverlay,
+            A::Copy => R::Forward,
+            _ => R::Suppress,
+        },
+    }
+}
+
+/// Route AppKit `Edit > Cut` (`⌘X`) against [`ActiveOverlay`]: cuts the
+/// selection inside any active overlay text field, and suppresses cleanly in
+/// terminal mode or non-text modals so `⌘X` never leaks raw `x` into the PTY.
+pub fn route_menu_cut(overlay: ActiveOverlay) -> MenuRoute {
+    match overlay {
+        ActiveOverlay::TabRename => {
+            MenuRoute::OverlayEdit(OverlayTextTarget::TabRename, OverlayEditAction::Cut)
+        }
+        ActiveOverlay::Palette => {
+            MenuRoute::OverlayEdit(OverlayTextTarget::Palette, OverlayEditAction::Cut)
+        }
+        ActiveOverlay::Search => {
+            MenuRoute::OverlayEdit(OverlayTextTarget::Search, OverlayEditAction::Cut)
+        }
+        ActiveOverlay::Settings {
+            has_text_field: true,
+        } => MenuRoute::OverlayEdit(OverlayTextTarget::SettingsField, OverlayEditAction::Cut),
+        ActiveOverlay::None
+        | ActiveOverlay::ConfirmClose
+        | ActiveOverlay::Help
+        | ActiveOverlay::Settings {
+            has_text_field: false,
+        }
+        | ActiveOverlay::Hints
+        | ActiveOverlay::ViMode => MenuRoute::Suppress,
+    }
+}
+
+/// Route an `Ime::Commit` against the active overlay so dead-key / CJK input
+/// lands inside an open overlay text field instead of leaking into the PTY.
+pub fn route_ime_commit(overlay: ActiveOverlay) -> ImeCommitRoute {
+    match overlay {
+        ActiveOverlay::None => ImeCommitRoute::Pty,
+        ActiveOverlay::TabRename => ImeCommitRoute::OverlayText(OverlayTextTarget::TabRename),
+        ActiveOverlay::Palette => ImeCommitRoute::OverlayText(OverlayTextTarget::Palette),
+        ActiveOverlay::Search => ImeCommitRoute::OverlayText(OverlayTextTarget::Search),
+        ActiveOverlay::Settings {
+            has_text_field: true,
+        } => ImeCommitRoute::OverlayText(OverlayTextTarget::SettingsField),
+        ActiveOverlay::ConfirmClose
+        | ActiveOverlay::Help
+        | ActiveOverlay::Settings {
+            has_text_field: false,
+        }
+        | ActiveOverlay::Hints
+        | ActiveOverlay::ViMode => ImeCommitRoute::Suppress,
+    }
+}
+
+/// Apply an [`OverlayEditAction`] (Cut / Copy / Paste / SelectAll) directly to
+/// a [`gui::TextEdit`], returning the [`gui::TextActionResult`] for clipboard
+/// and dirty/refilter handling.
+pub fn apply_overlay_edit_action(
+    edit: &mut gui::TextEdit,
+    action: OverlayEditAction,
+    paste_text: Option<&str>,
+) -> gui::TextActionResult {
+    let mapped = match action {
+        OverlayEditAction::Cut => gui::TextInputAction::Cut,
+        OverlayEditAction::Copy => gui::TextInputAction::Copy,
+        OverlayEditAction::Paste => gui::TextInputAction::Paste,
+        OverlayEditAction::SelectAll => gui::TextInputAction::Edit(gui::EditOp::SelectAll),
+    };
+    gui::apply_text_action(edit, mapped, paste_text)
+}
+
+/// True when `logical_key` is a bare modifier key (which winit emits as a
+/// `KeyboardInput` on macOS). Used to avoid dismissing peek cards, chrome
+/// menus, or modifier-hold overlays on bare Shift/Option/Cmd/Ctrl presses.
+pub fn is_modifier_only_key(logical_key: &Key) -> bool {
+    matches!(
+        logical_key,
+        Key::Named(
+            NamedKey::Shift
+                | NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::Super
+                | NamedKey::Hyper
+                | NamedKey::Meta
+                | NamedKey::CapsLock
+                | NamedKey::NumLock
+                | NamedKey::ScrollLock
+        )
+    )
+}
+
 /// Convert a winit key event + current modifiers into a [`Chord`] for keymap
 /// lookup. Returns `None` for modifier-only keypresses (the key IS a modifier).
 pub fn chord_from_event(logical_key: &Key, mods: ModifiersState) -> Option<Chord> {
@@ -90,9 +322,16 @@ impl App {
         event: winit::event::KeyEvent,
         event_loop: &ActiveEventLoop,
     ) {
+        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+        let key_without_modifiers = event.key_without_modifiers();
+        let text_with_all_modifiers = event
+            .text_with_all_modifiers()
+            .map(winit::keyboard::SmolStr::new);
         self.handle_keyboard_parts(
             event.logical_key,
+            Some(key_without_modifiers),
             event.text,
+            text_with_all_modifiers,
             event.state,
             event.repeat,
             event_loop,
@@ -104,10 +343,13 @@ impl App {
     /// cannot construct a winit `KeyEvent` (its `platform_specific` field is
     /// crate-private). Routing both paths through one body guarantees synthetic
     /// keys exercise the exact same overlay / keymap / encode logic as real ones.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_keyboard_parts(
         &mut self,
         logical_key: Key,
+        key_without_modifiers: Option<Key>,
         text: Option<winit::keyboard::SmolStr>,
+        text_with_all_modifiers: Option<winit::keyboard::SmolStr>,
         state: ElementState,
         repeat: bool,
         event_loop: &ActiveEventLoop,
@@ -126,12 +368,23 @@ impl App {
             state,
             repeat,
         };
+        let is_bare_mod = is_modifier_only_key(&event.logical_key);
         // A pressed non-modifier key turns a bare modifier HOLD into a chord, so
-        // disarm the numbered tab overlay. (Bare modifier presses come through as
-        // `ModifiersChanged`, not here, so this only fires for real keys.) Done
-        // before any consume-and-return path so the overlay always clears.
-        if event.state.is_pressed() && !event.repeat {
+        // disarm the numbered tab overlay. Done before any consume-and-return
+        // path so the overlay always clears.
+        if event.state.is_pressed() && !event.repeat && !is_bare_mod {
             self.cancel_mod_hold(event_loop);
+        }
+        // Pressing Escape while an IME / dead-key composition is active cancels
+        // the composition cleanly without leaking `0x1b` into the PTY or
+        // prematurely dismissing an open overlay (winit on macOS forwards
+        // `cancelOperation:` Escape without emitting an empty `Ime::Preedit`).
+        if event.state.is_pressed()
+            && self.preedit.is_some()
+            && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+        {
+            self.cancel_ime_composition(Some(event_loop));
+            return;
         }
         // Window-level shortcuts (fullscreen / maximize) are handled first,
         // before overlays, using the keymap so they can be rebound.
@@ -163,10 +416,34 @@ impl App {
             }
         }
 
-        // An inline peek card is dismissed by the next keypress. Esc only
-        // dismisses (it's consumed so it doesn't also reach the child); any other
-        // key clears the card and falls through to its normal handling below.
-        if event.state.is_pressed() && self.peek.is_some() {
+        // Confirm-close modal owns the entire keyboard: Esc cancels, Enter
+        // confirms, and every other key (including releases) is consumed.
+        if self.confirm_close.is_some() {
+            if event.state.is_pressed() {
+                match event.logical_key {
+                    Key::Named(NamedKey::Escape) => {
+                        self.confirm_close = None;
+                        self.force_full_redraw = true;
+                        self.mark_dirty(event_loop);
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        let pending = self.confirm_close.take();
+                        match pending {
+                            Some(ConfirmClose::ActiveTab) => self.close_active_tab(event_loop),
+                            Some(ConfirmClose::ActivePane) => self.close_pane(event_loop),
+                            None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+
+        // An inline peek card is dismissed by the next non-modifier keypress.
+        // Esc only dismisses (consumed so it doesn't reach the child); any
+        // other real key clears the card and falls through normally.
+        if event.state.is_pressed() && !is_bare_mod && self.peek.is_some() {
             let is_esc = matches!(event.logical_key, Key::Named(NamedKey::Escape));
             self.dismiss_peek(event_loop);
             if is_esc {
@@ -174,35 +451,112 @@ impl App {
             }
         }
 
+        // Help and Settings modals own the keyboard while open (checked BEFORE
+        // keymap dispatch so Cmd/Ctrl+V, Cmd+W, Cmd+T, and Cmd+, never leak to
+        // the hidden terminal or re-open settings instead of closing it).
+        if self.help_open || self.settings_open {
+            if event.state.is_pressed() {
+                let key = &event.logical_key;
+                let chord_action = chord_from_event(key, self.mods)
+                    .and_then(|c| self.config.keymap.get(&c).copied());
+                let toggle_settings = self.settings_open
+                    && ((self.mods.control_key()
+                        || (cfg!(target_os = "macos") && self.mods.super_key()))
+                        && matches!(key, Key::Character(s) if s.as_str() == ",")
+                        || chord_action == Some(KeyAction::Settings));
+                let toggle_help = self.help_open && chord_action == Some(KeyAction::Help);
+                // Esc inside settings closes an open dropdown first; only a
+                // second Esc (or F1 / Ctrl+, / Cmd+,) closes the whole panel.
+                if self.settings_open
+                    && matches!(key, Key::Named(NamedKey::Escape))
+                    && self.settings_drop != gui::SettingsDrop::None
+                {
+                    self.set_settings_drop(gui::SettingsDrop::None);
+                    self.force_full_redraw = true;
+                    self.mark_dirty(event_loop);
+                    return;
+                }
+                if matches!(key, Key::Named(NamedKey::Escape | NamedKey::F1))
+                    || toggle_settings
+                    || toggle_help
+                {
+                    self.close_help_and_settings(event_loop);
+                    return;
+                }
+                if self.settings_open {
+                    // An editable text field gets first crack at the key; only
+                    // nav/commit/None keys fall through to the form.
+                    if self.handle_settings_field_key(
+                        key,
+                        text_with_all_modifiers.as_deref(),
+                        event_loop,
+                    ) {
+                        return;
+                    }
+                    self.handle_settings_key(key.clone(), event_loop);
+                }
+            }
+            return; // consume all presses AND releases while Help/Settings is up
+        }
+
         // The command palette and the find bar own the keyboard while
         // open: every key is routed to them (query edit, list nav, jump,
         // Esc) and never reaches the child or the chrome shortcuts below.
-        // Checked before the Ctrl+Shift block so typing letters into the
-        // query isn't stolen by the clipboard/tab combos.
-        if event.state.is_pressed() && self.palette.is_some() {
-            if self.handle_palette_key(&event.logical_key, event_loop) {
-                return;
+        // Checked before keymap dispatch so typing or Cmd+V/C/A isn't stolen
+        // by terminal shortcuts (and key releases don't leak under Kitty).
+        if self.palette.is_some() {
+            if event.state.is_pressed() {
+                let is_toggle = chord_from_event(&event.logical_key, self.mods)
+                    .and_then(|c| self.config.keymap.get(&c).copied())
+                    == Some(KeyAction::CommandPalette);
+                if is_toggle {
+                    self.close_palette(event_loop);
+                } else {
+                    self.handle_palette_key(
+                        &event.logical_key,
+                        text_with_all_modifiers.as_deref(),
+                        event_loop,
+                    );
+                }
             }
             return; // consume everything while the palette is up
         }
-        if event.state.is_pressed() && self.search.is_some() {
-            if self.handle_search_key(&event.logical_key, event_loop) {
-                return;
+        if self.search.is_some() {
+            if event.state.is_pressed() {
+                let is_toggle = chord_from_event(&event.logical_key, self.mods)
+                    .and_then(|c| self.config.keymap.get(&c).copied())
+                    == Some(KeyAction::Search);
+                if is_toggle {
+                    self.close_search(event_loop);
+                } else {
+                    self.handle_search_key(
+                        &event.logical_key,
+                        text_with_all_modifiers.as_deref(),
+                        event_loop,
+                    );
+                }
             }
             return; // consume everything while the find bar is up
         }
         // Hints mode owns the keyboard while open: every key narrows/fires a label
         // or cancels. Checked before the keymap dispatch so a bare label letter is
-        // never stolen by a chord. (The open action itself is a keymap chord that
-        // can only fire when the mode is closed.)
-        if event.state.is_pressed() && self.hints_open() {
-            self.handle_hints_key(&event.logical_key, event_loop);
+        // never stolen by a chord.
+        if self.hints_open() {
+            if event.state.is_pressed() {
+                self.handle_hints_key(&event.logical_key, event_loop);
+            }
             return; // consume everything while hints are up
         }
         // The inline tab-rename editor owns the keyboard while open: text
         // edits the title, Enter commits, Esc cancels. Consume everything.
-        if event.state.is_pressed() && self.is_renaming_tab() {
-            self.handle_rename_key(&event.logical_key, event_loop);
+        if self.is_renaming_tab() {
+            if event.state.is_pressed() {
+                self.handle_rename_key(
+                    &event.logical_key,
+                    text_with_all_modifiers.as_deref(),
+                    event_loop,
+                );
+            }
             return;
         }
 
@@ -212,7 +566,10 @@ impl App {
         // …) are never stolen by a chord or forwarded to the child — EXCEPT the
         // bound toggle chord itself, which we let fall through so its keymap
         // action can exit the mode (and a user-rebound toggle still works).
-        if event.state.is_pressed() && self.vi.active {
+        if self.vi.active {
+            if !event.state.is_pressed() {
+                return; // don't leak key releases to a paused Kitty app
+            }
             let is_toggle_chord = chord_from_event(&event.logical_key, self.mods)
                 .and_then(|c| self.config.keymap.get(&c).copied())
                 == Some(KeyAction::ViMode);
@@ -290,13 +647,16 @@ impl App {
             }
         }
 
-        // Alt+Arrow moves focus between tiled panes (no-op when not split,
-        // so a single-pane tab passes Alt+Arrow through to the child).
-        // This is NOT in the keymap because it is not a simple chord: it only
-        // fires when a split exists, and falls through to the child otherwise.
+        // Alt+Arrow moves focus between tiled panes on non-macOS platforms
+        // (no-op when not split). On macOS, `Cmd+Arrow` already navigates
+        // split panes (`mac_default_binds()`), leaving `Option+ArrowLeft/Right`
+        // free for shell word-motion even in split tabs.
+        #[cfg(not(target_os = "macos"))]
         if event.state.is_pressed()
             && self.mods.alt_key()
             && !self.mods.control_key()
+            && !self.mods.shift_key()
+            && !self.mods.super_key()
             && self.is_split()
             && let Key::Named(named) = &event.logical_key
         {
@@ -314,8 +674,8 @@ impl App {
         }
 
         // While the dropdown is open, Up/Down/Enter/Esc navigate it.
-        // All other keys close it and pass through to the normal handler.
-        if event.state.is_pressed() && self.menu_open {
+        // All other non-modifier keys close it and pass through normally.
+        if event.state.is_pressed() && !is_bare_mod && self.menu_open {
             let key = &event.logical_key;
             if self.handle_menu_key(key, event_loop) {
                 return;
@@ -326,7 +686,7 @@ impl App {
         }
 
         // While the tab right-click menu is open, Up/Down/Enter/Esc navigate it.
-        if event.state.is_pressed() && self.tab_menu_target.is_some() {
+        if event.state.is_pressed() && !is_bare_mod && self.tab_menu_target.is_some() {
             let key = &event.logical_key;
             if self.handle_tab_menu_key(key, event_loop) {
                 return;
@@ -336,7 +696,7 @@ impl App {
         }
 
         // While the pane ⋮ menu is open, Up/Down/Enter/Esc navigate it.
-        if event.state.is_pressed() && self.pane_menu_open.is_some() {
+        if event.state.is_pressed() && !is_bare_mod && self.pane_menu_open.is_some() {
             let n = Self::PANE_MENU_ITEMS.len();
             let key = &event.logical_key;
             match key {
@@ -368,50 +728,6 @@ impl App {
             }
         }
 
-        // While an overlay is open it owns the keyboard — nothing reaches
-        // the child. Esc / F1 / Ctrl+, close it; settings handles nav/edit.
-        // Note: Help / Settings open actions are handled by the keymap dispatch
-        // above; the close-overlay path below is overlay-navigation-specific.
-        if event.state.is_pressed() && (self.help_open || self.settings_open) {
-            let key = &event.logical_key;
-            let toggle_settings = (self.mods.control_key()
-                || (cfg!(target_os = "macos") && self.mods.super_key()))
-                && matches!(key, Key::Character(s) if s.as_str() == ",");
-            // Esc inside settings closes an open dropdown first; only a
-            // second Esc (or F1 / Ctrl+,) closes the whole panel.
-            if self.settings_open
-                && matches!(key, Key::Named(NamedKey::Escape))
-                && self.settings_drop != gui::SettingsDrop::None
-            {
-                self.set_settings_drop(gui::SettingsDrop::None);
-                self.force_full_redraw = true;
-                self.mark_dirty(event_loop);
-                return;
-            }
-            if matches!(key, Key::Named(NamedKey::Escape | NamedKey::F1)) || toggle_settings {
-                self.help_open = false;
-                self.settings_open = false;
-                self.set_settings_drop(gui::SettingsDrop::None);
-                // Clear the opening-gesture guard on a keyboard close so a stale
-                // `true` (e.g. opened by cog, then closed by Esc before any click
-                // edge consumed it) cannot leak into the next overlay and swallow
-                // that overlay's first outside-click dismiss.
-                self.overlay_opened_by_press = false;
-                self.force_full_redraw = true;
-                self.mark_dirty(event_loop);
-                return;
-            }
-            if self.settings_open {
-                // An editable text field (Word seps / Font features) gets first
-                // crack at the key; only nav/commit keys fall through to the form.
-                if self.handle_settings_field_key(key, event_loop) {
-                    return;
-                }
-                self.handle_settings_key(key.clone(), event_loop);
-            }
-            return; // consume all other keys while an overlay is up
-        }
-
         // Build kitty keyboard protocol flags from the terminal's current mode.
         // Level 1 (DISAMBIGUATE_ESC_CODES) makes modified named keys go as
         // CSI-u. Higher levels add repeat/release events, alternate keys, and
@@ -430,12 +746,20 @@ impl App {
         // forbids the ambiguous SS3 form for cursor keys, so suppress app-cursor
         // mode when kitty is active — those keys then fall to unambiguous CSI.
         let app_cursor = mode.contains(TermMode::APP_CURSOR) && !kitty.active();
-        if let Some(bytes) = encode_key_parts(
+        let option_ctx = OptionKeyContext::for_host(
+            self.config.macos_option_as_alt,
+            self.lalt_pressed,
+            self.ralt_pressed,
+        );
+        if let Some(bytes) = encode_key_parts_with_option(
             &event.logical_key,
+            key_without_modifiers.as_ref(),
             event.text.as_deref(),
+            text_with_all_modifiers.as_deref(),
             event.state.is_pressed(),
             event.repeat,
             self.mods,
+            option_ctx,
             kitty,
             app_cursor,
             self.modify_other_keys,
@@ -463,6 +787,215 @@ impl App {
             // typing while scrolled up into a paused/blocked program. Repaint
             // unconditionally so the view never stays frozen in scrollback.
             self.mark_dirty(event_loop);
+        }
+    }
+
+    /// Translate one keypress inside an active overlay text input (`Search`,
+    /// `CommandPalette`, `TabRename`, `Settings` field) using the live
+    /// platform/Option-as-Alt context.
+    pub(crate) fn map_overlay_text_key(
+        &self,
+        key: &Key,
+        text_with_all_modifiers: Option<&str>,
+    ) -> gui::TextInputAction {
+        let option_ctx = OptionKeyContext::for_host(
+            self.config.macos_option_as_alt,
+            self.lalt_pressed,
+            self.ralt_pressed,
+        );
+        let (named, text) = super::settings::key_to_text_parts(key);
+        gui::map_text_key_with_mods(
+            named.as_deref(),
+            text.as_deref(),
+            text_with_all_modifiers,
+            self.mods.control_key(),
+            self.mods.alt_key(),
+            self.mods.super_key(),
+            self.mods.shift_key(),
+            option_ctx.is_macos,
+            option_ctx.printable_alt_active(self.mods.alt_key()),
+        )
+    }
+
+    /// Inspect the highest-priority overlay currently owning keyboard / menu
+    /// focus. Matches the exact precedence order enforced by
+    /// [`Self::handle_keyboard_parts`].
+    pub(crate) fn active_overlay(&self) -> ActiveOverlay {
+        if self.confirm_close.is_some() {
+            ActiveOverlay::ConfirmClose
+        } else if self.help_open {
+            ActiveOverlay::Help
+        } else if self.settings_open {
+            ActiveOverlay::Settings {
+                has_text_field: self.settings_editing_field().is_some(),
+            }
+        } else if self.palette.is_some() {
+            ActiveOverlay::Palette
+        } else if self.search.is_some() {
+            ActiveOverlay::Search
+        } else if self.hints_open() {
+            ActiveOverlay::Hints
+        } else if self.is_renaming_tab() {
+            ActiveOverlay::TabRename
+        } else if self.vi.active {
+            ActiveOverlay::ViMode
+        } else {
+            ActiveOverlay::None
+        }
+    }
+
+    /// Dismiss transient chrome dropdowns / context menus (`menu_open`,
+    /// `tab_menu_target`, `pane_menu_open`).
+    pub(crate) fn dismiss_chrome_menus(&mut self) {
+        self.menu_open = false;
+        self.menu_items = None;
+        self.menu_anchor = None;
+        self.menu_anchor_px = None;
+        self.tab_menu_target = None;
+        self.tab_menu_anchor_px = None;
+        self.pane_menu_open = None;
+    }
+
+    /// Dismiss overlays that would conflict with opening Settings or Help.
+    pub(crate) fn dismiss_conflicting_overlays_for_settings(&mut self) {
+        self.dismiss_chrome_menus();
+        self.help_open = false;
+        self.tab_rename = None;
+        self.palette = None;
+        self.search = None;
+        self.hints = None;
+    }
+
+    /// Close Help and/or Settings state cleanly (without requiring an
+    /// `ActiveEventLoop`, for immediate-mode UI button callbacks too).
+    pub(crate) fn close_help_and_settings_state(&mut self) {
+        self.help_open = false;
+        self.settings_open = false;
+        self.set_settings_drop(gui::SettingsDrop::None);
+        self.cancel_profile_rename();
+        self.gui_focused = None;
+        // Clear the opening-gesture guard on a keyboard/menu/button close so a
+        // stale `true` cannot leak into the next overlay and swallow its first
+        // outside-click dismiss.
+        self.overlay_opened_by_press = false;
+        self.cancel_ime_composition(None);
+    }
+
+    /// Close the Help and/or Settings modal and trigger a full redraw.
+    pub(crate) fn close_help_and_settings(&mut self, event_loop: &ActiveEventLoop) {
+        self.close_help_and_settings_state();
+        self.force_full_redraw = true;
+        self.mark_dirty(event_loop);
+    }
+
+    /// Open the Help modal cleanly, dismissing conflicting overlays and any
+    /// active IME preedit.
+    pub(crate) fn open_help(&mut self, event_loop: &ActiveEventLoop) {
+        self.cancel_ime_composition(Some(event_loop));
+        self.dismiss_chrome_menus();
+        self.settings_open = false;
+        self.set_settings_drop(gui::SettingsDrop::None);
+        self.cancel_profile_rename();
+        self.gui_focused = None;
+        self.tab_rename = None;
+        self.palette = None;
+        self.search = None;
+        self.hints = None;
+        self.help_open = true;
+        self.force_full_redraw = true;
+        self.mark_dirty(event_loop);
+    }
+
+    /// Apply a text/clipboard/IME action to the specified overlay text target.
+    pub(crate) fn apply_overlay_text_action(
+        &mut self,
+        target: OverlayTextTarget,
+        action: gui::TextInputAction,
+        paste_text: Option<&str>,
+        event_loop: &ActiveEventLoop,
+    ) {
+        match target {
+            OverlayTextTarget::Search => {
+                self.apply_search_text_action(action, paste_text, event_loop);
+            }
+            OverlayTextTarget::Palette => {
+                self.apply_palette_text_action(action, paste_text, event_loop);
+            }
+            OverlayTextTarget::TabRename => {
+                self.apply_rename_text_action(action, paste_text, event_loop);
+            }
+            OverlayTextTarget::SettingsField => {
+                self.apply_settings_field_text_action(action, paste_text, event_loop);
+            }
+        }
+    }
+
+    /// Apply a routed [`OverlayEditAction`] (Cut / Copy / Paste / SelectAll)
+    /// into the active overlay text field.
+    fn apply_overlay_menu_edit(
+        &mut self,
+        target: OverlayTextTarget,
+        edit_action: OverlayEditAction,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let paste_text = if edit_action == OverlayEditAction::Paste {
+            self.clipboard_text()
+        } else {
+            None
+        };
+        let mapped = match edit_action {
+            OverlayEditAction::Cut => gui::TextInputAction::Cut,
+            OverlayEditAction::Copy => gui::TextInputAction::Copy,
+            OverlayEditAction::Paste => gui::TextInputAction::Paste,
+            OverlayEditAction::SelectAll => gui::TextInputAction::Edit(gui::EditOp::SelectAll),
+        };
+        self.apply_overlay_text_action(target, mapped, paste_text.as_deref(), event_loop);
+    }
+
+    /// Dispatch a macOS AppKit `NSMenu` [`UserEvent::MenuAction`] respecting
+    /// whichever overlay currently owns focus.
+    pub(super) fn handle_menu_action(&mut self, action: KeyAction, event_loop: &ActiveEventLoop) {
+        if self.peek.is_some() {
+            self.dismiss_peek(event_loop);
+        }
+        // Dismiss transient chrome dropdowns / context menus before executing a
+        // menu-bar action so actions never mutate tabs behind an open menu.
+        if self.menu_open || self.tab_menu_target.is_some() || self.pane_menu_open.is_some() {
+            self.dismiss_chrome_menus();
+            self.force_full_redraw = true;
+            self.mark_dirty(event_loop);
+        }
+        let overlay = self.active_overlay();
+        match route_menu_action(action, overlay) {
+            MenuRoute::Forward => self.run_key_action(action, event_loop),
+            MenuRoute::Suppress => {}
+            MenuRoute::ToggleCloseOverlay => match overlay {
+                ActiveOverlay::Settings { .. } | ActiveOverlay::Help => {
+                    self.close_help_and_settings(event_loop);
+                }
+                ActiveOverlay::Palette => self.close_palette(event_loop),
+                ActiveOverlay::Search => self.close_search(event_loop),
+                ActiveOverlay::Hints => self.close_hints(event_loop),
+                ActiveOverlay::ViMode => self.vi_toggle(event_loop),
+                ActiveOverlay::ConfirmClose => {
+                    self.confirm_close = None;
+                    self.force_full_redraw = true;
+                    self.mark_dirty(event_loop);
+                }
+                ActiveOverlay::TabRename => self.cancel_tab_rename(event_loop),
+                ActiveOverlay::None => {}
+            },
+            MenuRoute::OverlayEdit(target, edit_action) => {
+                self.apply_overlay_menu_edit(target, edit_action, event_loop);
+            }
+        }
+    }
+
+    /// Dispatch macOS AppKit `Edit > Cut` (`⌘X`) into the active overlay text
+    /// field, or suppress cleanly when no overlay text field owns focus.
+    pub(super) fn handle_menu_cut(&mut self, event_loop: &ActiveEventLoop) {
+        if let MenuRoute::OverlayEdit(target, edit_action) = route_menu_cut(self.active_overlay()) {
+            self.apply_overlay_menu_edit(target, edit_action, event_loop);
         }
     }
 
@@ -499,11 +1032,7 @@ impl App {
                 self.force_full_redraw = true;
                 self.mark_dirty(event_loop);
             }
-            Help => {
-                self.help_open = true;
-                self.force_full_redraw = true;
-                self.mark_dirty(event_loop);
-            }
+            Help => self.open_help(event_loop),
             Search => self.open_search(event_loop),
             CommandPalette => self.open_palette(event_loop),
             Copy => {
@@ -640,5 +1169,329 @@ impl App {
         }
         drop(term);
         self.mark_dirty(event_loop);
+    }
+}
+
+#[cfg(test)]
+mod overlay_menu_tests {
+    use super::*;
+    use crate::config::{KeyAction, Platform, keymap::default_keymap};
+
+    #[test]
+    fn mac_menu_shortcuts_never_conflict_with_mac_default_keymap() {
+        let mac = default_keymap(Platform::Mac);
+        for &(eq, expected) in MAC_MENU_SHORTCUTS {
+            let needs_shift =
+                eq.chars().next().is_some_and(|c| c.is_ascii_uppercase()) || eq == "{" || eq == "}";
+            let mods = if needs_shift {
+                ModifiersState::SUPER | ModifiersState::SHIFT
+            } else {
+                ModifiersState::SUPER
+            };
+            let chord = chord_from_event(&Key::Character(eq.into()), mods)
+                .expect("menu shortcut should produce chord");
+            if let Some(&bound) = mac.get(&chord) {
+                assert_eq!(
+                    bound, expected,
+                    "AppKit menu keyEquivalent '{eq}' ({chord:?}) conflicts with macOS default keymap action {bound:?} (expected {expected:?})"
+                );
+            }
+        }
+        // Explicitly assert `{` and `}` map to MoveTabLeft / MoveTabRight
+        // (regression guard against Window > Next/Previous Tab hijacking them).
+        assert!(MAC_MENU_SHORTCUTS.contains(&("{", KeyAction::MoveTabLeft)));
+        assert!(MAC_MENU_SHORTCUTS.contains(&("}", KeyAction::MoveTabRight)));
+        assert!(
+            !MAC_MENU_SHORTCUTS
+                .iter()
+                .any(|(_, a)| matches!(a, KeyAction::NextTab | KeyAction::PrevTab))
+        );
+    }
+
+    #[test]
+    fn menu_actions_forward_when_no_overlay_open() {
+        for action in [
+            KeyAction::Copy,
+            KeyAction::Paste,
+            KeyAction::SelectAll,
+            KeyAction::Search,
+            KeyAction::CommandPalette,
+            KeyAction::Settings,
+            KeyAction::Help,
+            KeyAction::NewTab,
+            KeyAction::ClosePane,
+            KeyAction::SplitVertical,
+            KeyAction::SplitHorizontal,
+            KeyAction::NextTab,
+            KeyAction::PrevTab,
+            KeyAction::MoveTabLeft,
+            KeyAction::MoveTabRight,
+            KeyAction::ToggleFullscreen,
+            KeyAction::ToggleMaximize,
+            KeyAction::ToggleZoom,
+            KeyAction::FontIncrease,
+            KeyAction::FontDecrease,
+            KeyAction::FontReset,
+        ] {
+            assert_eq!(
+                route_menu_action(action, ActiveOverlay::None),
+                MenuRoute::Forward,
+                "action {action:?} should forward when no overlay is active"
+            );
+        }
+        // Edit > Cut is suppressed in terminal mode (never leaks `x` to PTY).
+        assert_eq!(route_menu_cut(ActiveOverlay::None), MenuRoute::Suppress);
+    }
+
+    #[test]
+    fn appkit_edit_menu_routes_into_active_overlay_text_fields_not_terminal() {
+        let targets = [
+            (ActiveOverlay::Search, OverlayTextTarget::Search),
+            (ActiveOverlay::Palette, OverlayTextTarget::Palette),
+            (ActiveOverlay::TabRename, OverlayTextTarget::TabRename),
+            (
+                ActiveOverlay::Settings {
+                    has_text_field: true,
+                },
+                OverlayTextTarget::SettingsField,
+            ),
+        ];
+
+        for (overlay, target) in targets {
+            assert_eq!(
+                route_menu_cut(overlay),
+                MenuRoute::OverlayEdit(target, OverlayEditAction::Cut)
+            );
+            assert_eq!(
+                route_menu_action(KeyAction::Copy, overlay),
+                MenuRoute::OverlayEdit(target, OverlayEditAction::Copy)
+            );
+            assert_eq!(
+                route_menu_action(KeyAction::Paste, overlay),
+                MenuRoute::OverlayEdit(target, OverlayEditAction::Paste)
+            );
+            assert_eq!(
+                route_menu_action(KeyAction::SelectAll, overlay),
+                MenuRoute::OverlayEdit(target, OverlayEditAction::SelectAll)
+            );
+            // Terminal-mutating menu actions must NEVER leak behind text overlays.
+            for blocked in [
+                KeyAction::ClosePane,
+                KeyAction::NewTab,
+                KeyAction::SplitVertical,
+                KeyAction::SplitHorizontal,
+                KeyAction::NextTab,
+                KeyAction::PrevTab,
+                KeyAction::MoveTabLeft,
+                KeyAction::MoveTabRight,
+                KeyAction::ToggleZoom,
+                KeyAction::FontIncrease,
+            ] {
+                assert_eq!(
+                    route_menu_action(blocked, overlay),
+                    MenuRoute::Suppress,
+                    "{blocked:?} must be suppressed while {overlay:?} is open"
+                );
+            }
+            // Window-level fullscreen/maximize stay usable.
+            assert_eq!(
+                route_menu_action(KeyAction::ToggleFullscreen, overlay),
+                MenuRoute::Forward
+            );
+        }
+    }
+
+    #[test]
+    fn appkit_menu_toggles_matching_overlay_and_suppresses_non_text_modals() {
+        assert_eq!(
+            route_menu_action(
+                KeyAction::Settings,
+                ActiveOverlay::Settings {
+                    has_text_field: false
+                }
+            ),
+            MenuRoute::ToggleCloseOverlay
+        );
+        assert_eq!(
+            route_menu_action(
+                KeyAction::Settings,
+                ActiveOverlay::Settings {
+                    has_text_field: true
+                }
+            ),
+            MenuRoute::ToggleCloseOverlay
+        );
+        assert_eq!(
+            route_menu_action(KeyAction::Help, ActiveOverlay::Help),
+            MenuRoute::ToggleCloseOverlay
+        );
+        assert_eq!(
+            route_menu_action(KeyAction::Search, ActiveOverlay::Search),
+            MenuRoute::ToggleCloseOverlay
+        );
+        assert_eq!(
+            route_menu_action(KeyAction::CommandPalette, ActiveOverlay::Palette),
+            MenuRoute::ToggleCloseOverlay
+        );
+        assert_eq!(
+            route_menu_action(KeyAction::Hints, ActiveOverlay::Hints),
+            MenuRoute::ToggleCloseOverlay
+        );
+        assert_eq!(
+            route_menu_action(KeyAction::ViMode, ActiveOverlay::ViMode),
+            MenuRoute::ToggleCloseOverlay
+        );
+
+        for modal in [
+            ActiveOverlay::ConfirmClose,
+            ActiveOverlay::Help,
+            ActiveOverlay::Hints,
+            ActiveOverlay::Settings {
+                has_text_field: false,
+            },
+        ] {
+            assert_eq!(route_menu_cut(modal), MenuRoute::Suppress);
+            for action in [
+                KeyAction::Copy,
+                KeyAction::Paste,
+                KeyAction::SelectAll,
+                KeyAction::ClosePane,
+                KeyAction::NewTab,
+                KeyAction::SplitVertical,
+            ] {
+                assert_eq!(
+                    route_menu_action(action, modal),
+                    MenuRoute::Suppress,
+                    "{action:?} must be suppressed in {modal:?}"
+                );
+            }
+        }
+
+        // ViMode allows Copy (yanking visual selection) but blocks Cut/Paste/ClosePane.
+        assert_eq!(
+            route_menu_action(KeyAction::Copy, ActiveOverlay::ViMode),
+            MenuRoute::Forward
+        );
+        assert_eq!(route_menu_cut(ActiveOverlay::ViMode), MenuRoute::Suppress);
+        assert_eq!(
+            route_menu_action(KeyAction::Paste, ActiveOverlay::ViMode),
+            MenuRoute::Suppress
+        );
+        assert_eq!(
+            route_menu_action(KeyAction::ClosePane, ActiveOverlay::ViMode),
+            MenuRoute::Suppress
+        );
+    }
+
+    #[test]
+    fn overlay_text_edit_handles_cut_paste_select_all_and_copy_without_touching_pty() {
+        let mut edit = gui::TextEdit::default();
+        edit.set_text("hello");
+
+        let r1 = apply_overlay_edit_action(&mut edit, OverlayEditAction::Paste, Some(" world"));
+        assert!(r1.changed);
+        assert_eq!(edit.text(), "hello world");
+
+        let r_empty = apply_overlay_edit_action(&mut edit, OverlayEditAction::Copy, None);
+        assert_eq!(r_empty.clip, gui::ClipReq::None);
+
+        let r_sel = apply_overlay_edit_action(&mut edit, OverlayEditAction::SelectAll, None);
+        assert!(!r_sel.changed);
+        assert_eq!(edit.selection(), Some((0, "hello world".len())));
+
+        let r_copy = apply_overlay_edit_action(&mut edit, OverlayEditAction::Copy, None);
+        assert_eq!(r_copy.clip, gui::ClipReq::Copy("hello world".to_string()));
+
+        let r_cut = apply_overlay_edit_action(&mut edit, OverlayEditAction::Cut, None);
+        assert!(r_cut.changed);
+        assert_eq!(r_cut.clip, gui::ClipReq::Cut("hello world".to_string()));
+        assert_eq!(edit.text(), "");
+    }
+
+    #[test]
+    fn ime_commit_routes_to_active_overlay_text_field_and_never_leaks_to_pty() {
+        assert_eq!(route_ime_commit(ActiveOverlay::None), ImeCommitRoute::Pty);
+        assert_eq!(
+            route_ime_commit(ActiveOverlay::Search),
+            ImeCommitRoute::OverlayText(OverlayTextTarget::Search)
+        );
+        assert_eq!(
+            route_ime_commit(ActiveOverlay::Palette),
+            ImeCommitRoute::OverlayText(OverlayTextTarget::Palette)
+        );
+        assert_eq!(
+            route_ime_commit(ActiveOverlay::TabRename),
+            ImeCommitRoute::OverlayText(OverlayTextTarget::TabRename)
+        );
+        assert_eq!(
+            route_ime_commit(ActiveOverlay::Settings {
+                has_text_field: true
+            }),
+            ImeCommitRoute::OverlayText(OverlayTextTarget::SettingsField)
+        );
+        for non_text in [
+            ActiveOverlay::ConfirmClose,
+            ActiveOverlay::Help,
+            ActiveOverlay::Hints,
+            ActiveOverlay::Settings {
+                has_text_field: false,
+            },
+            ActiveOverlay::ViMode,
+        ] {
+            assert_eq!(route_ime_commit(non_text), ImeCommitRoute::Suppress);
+        }
+    }
+
+    #[test]
+    fn settings_field_nav_arrows_and_control_chars_do_not_trap_focus_or_insert() {
+        use super::super::settings_fields::settings_field_allows_form_fallthrough;
+        // Unmodified Tab/Shift+Tab/ArrowUp/ArrowDown/Enter/Escape fall through
+        // to the Settings form handler so focus is never trapped on a field.
+        for (key, mods) in [
+            (Key::Named(NamedKey::Tab), ModifiersState::empty()),
+            (Key::Named(NamedKey::Tab), ModifiersState::SHIFT),
+            (Key::Named(NamedKey::ArrowUp), ModifiersState::empty()),
+            (Key::Named(NamedKey::ArrowDown), ModifiersState::empty()),
+            (Key::Named(NamedKey::Enter), ModifiersState::empty()),
+            (Key::Named(NamedKey::Escape), ModifiersState::empty()),
+        ] {
+            assert!(
+                settings_field_allows_form_fallthrough(&key, mods),
+                "{key:?} ({mods:?}) must fall through to Settings form handler"
+            );
+        }
+        // Suppressed modified shortcuts (Ctrl+Space IME switcher, Cmd+Space,
+        // Option+Space, Cmd+-/=, Ctrl+-/=, Cmd+Enter) must NEVER fall through
+        // to `handle_settings_key` (would otherwise trigger save/adjust!).
+        for (key, mods) in [
+            (Key::Named(NamedKey::Space), ModifiersState::CONTROL),
+            (Key::Named(NamedKey::Space), ModifiersState::SUPER),
+            (Key::Named(NamedKey::Space), ModifiersState::ALT),
+            (Key::Character("-".into()), ModifiersState::SUPER),
+            (Key::Character("=".into()), ModifiersState::SUPER),
+            (Key::Character("-".into()), ModifiersState::CONTROL),
+            (Key::Named(NamedKey::Enter), ModifiersState::SUPER),
+            (Key::Named(NamedKey::ArrowUp), ModifiersState::CONTROL),
+        ] {
+            assert!(
+                !settings_field_allows_form_fallthrough(&key, mods),
+                "{key:?} ({mods:?}) must NOT fall through to Settings form activation"
+            );
+        }
+        // Control characters in Key::Character are filtered out.
+        assert_eq!(
+            super::super::settings::key_to_text_parts(&Key::Character("\x1b".into())),
+            (None, None)
+        );
+        assert_eq!(
+            super::super::settings::key_to_text_parts(&Key::Character("\x07".into())),
+            (None, None)
+        );
+        // Bare modifiers are detected accurately.
+        assert!(is_modifier_only_key(&Key::Named(NamedKey::Shift)));
+        assert!(is_modifier_only_key(&Key::Named(NamedKey::Alt)));
+        assert!(is_modifier_only_key(&Key::Named(NamedKey::Super)));
+        assert!(!is_modifier_only_key(&Key::Named(NamedKey::Escape)));
+        assert!(!is_modifier_only_key(&Key::Character("a".into())));
     }
 }

@@ -651,6 +651,11 @@ pub enum UserEvent {
     /// the variant is still matched everywhere, so it is `dead_code` off-macOS.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     MenuAction(crate::config::KeyAction),
+    /// macOS `Edit > Cut` (`⌘X`): cuts selected text inside an active overlay
+    /// text field (Find, Command Palette, Tab Rename, Settings field) and is
+    /// safely suppressed when the terminal owns focus (never leaks `x` to PTY).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    MenuCut,
     /// An OSC 133-tracked command FINISHED (a `D` mark closed its block) in the
     /// session `usize`. Carries the (best-effort) command text, the exit code, and
     /// how long it ran. The UI thread fires a desktop notification when the

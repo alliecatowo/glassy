@@ -337,6 +337,10 @@ impl App {
                 .collect()
         };
 
+        let focused_preedit = (self.active_overlay() == ActiveOverlay::None)
+            .then(|| self.preedit.as_ref().filter(|p| !p.is_empty()).cloned())
+            .flatten();
+
         // Disjoint field borrows: `renderer` (mut), `panes`/`pty` (shared) are
         // distinct fields, so the borrow checker allows them together as long as
         // we don't route through a whole-`self` method past this point.
@@ -378,6 +382,11 @@ impl App {
                     win_focused,
                     blink_on,
                     hovered_link.as_deref(),
+                    if is_focused {
+                        focused_preedit.as_ref()
+                    } else {
+                        None
+                    },
                 );
                 renderer.end_pane();
             } else {
@@ -661,6 +670,12 @@ impl App {
             if help_result.close {
                 self.help_open = false;
                 self.overlay_opened_by_press = false;
+                if ime::cancel_preedit(&mut self.preedit)
+                    && let Some(w) = self.window.as_ref()
+                {
+                    w.set_ime_allowed(false);
+                    w.set_ime_allowed(true);
+                }
                 self.force_full_redraw = true;
             }
         }
@@ -1163,6 +1178,7 @@ impl App {
         damaged
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_pane(
         renderer: &mut Renderer,
         pty: &Pty,
@@ -1171,6 +1187,7 @@ impl App {
         win_focused: bool,
         blink_on: bool,
         hovered_link: Option<&str>,
+        preedit: Option<&ime::Preedit>,
     ) {
         // Audited (w15 alacritty-surface, FairMutex item): every per-frame
         // term-lock site in the render/UI path (here and in `render.rs`) keeps
@@ -1353,10 +1370,28 @@ impl App {
                         // `begin_row` here; see the single-pane cursor overlay
                         // fallback (src/app/render.rs) for the full rationale.
                         renderer.resume_row(r);
+                        row_started[r] = true;
                     }
                     renderer.push_cursor(cursor_col as usize, r, overlay, cursor_color);
                 }
             }
+        }
+
+        // Focused-pane IME preedit overlay (mirrors single-pane `render.rs`).
+        if let Some(preedit) = preedit.filter(|p| !p.is_empty())
+            && cursor_row >= 0
+            && cursor_row < rows as i32
+            && cursor_col >= 0
+            && cursor_col < cols as i32
+        {
+            let pr = cursor_row as usize;
+            let pc = cursor_col as usize;
+            if row_started[pr] {
+                renderer.set_cur_row(pr);
+            } else {
+                renderer.resume_row(pr);
+            }
+            ime::paint_preedit(renderer, preedit, pc, pr, cols);
         }
     }
 }

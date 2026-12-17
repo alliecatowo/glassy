@@ -423,17 +423,33 @@ impl super::App {
     /// then restores it.
     fn synth_key(&mut self, key: Key, mods: ModifiersState, event_loop: &ActiveEventLoop) {
         let prev = self.mods;
+        let prev_lalt = self.lalt_pressed;
+        let prev_ralt = self.ralt_pressed;
         self.mods = mods;
+        self.lalt_pressed = mods.alt_key();
+        self.ralt_pressed = false;
         let text = key_text(&key);
         self.handle_keyboard_parts(
             key.clone(),
+            None,
+            text.clone(),
             text.clone(),
             ElementState::Pressed,
             false,
             event_loop,
         );
-        self.handle_keyboard_parts(key, text, ElementState::Released, false, event_loop);
+        self.handle_keyboard_parts(
+            key,
+            None,
+            text.clone(),
+            text,
+            ElementState::Released,
+            false,
+            event_loop,
+        );
         self.mods = prev;
+        self.lalt_pressed = prev_lalt;
+        self.ralt_pressed = prev_ralt;
     }
 }
 

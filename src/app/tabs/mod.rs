@@ -39,6 +39,8 @@ impl App {
             rows: 0,
             base_font_px: None,
             mods: ModifiersState::empty(),
+            lalt_pressed: false,
+            ralt_pressed: false,
             focused: true,
             started: Instant::now(),
             first_frame_done: false,
@@ -406,6 +408,7 @@ impl App {
         };
         let m = renderer.cell_metrics();
         let (pad_x, pad_y) = (renderer.pad_x(), renderer.pad_y());
+        self.cancel_ime_composition(Some(event_loop));
         let id = self.next_id;
         // Inherit the current tab's cwd (from OSC 7) so the new tab opens where the
         // user is, not in $HOME.
@@ -542,6 +545,7 @@ impl App {
         // env var alacritty_terminal itself resolves a `None` shell from) or
         // `/bin/sh`.
         let shell_program = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        self.cancel_ime_composition(Some(event_loop));
         let (program, args) = scratch_shell_parts(shell_program, cmdline);
         let shell = Shell::new(program, args);
         let pty = match Pty::spawn(
@@ -660,6 +664,7 @@ impl App {
         let Some(bi) = self.background.iter().position(|s| s.id == target_id) else {
             return;
         };
+        self.cancel_ime_composition(Some(event_loop));
         // Park the current active, then swap in the target (clearing its activity).
         if let Some(cur) = self.pty.take() {
             self.background.push(Session {
@@ -734,6 +739,7 @@ impl App {
     /// immediately. The modal's "Close" button then calls `close_pane` directly.
     pub(crate) fn try_close_pane(&mut self, event_loop: &ActiveEventLoop) {
         if self.has_running_child() {
+            self.cancel_ime_composition(Some(event_loop));
             self.confirm_close = Some(ConfirmClose::ActivePane);
             self.force_full_redraw = true;
             self.mark_dirty(event_loop);
@@ -745,6 +751,7 @@ impl App {
     /// Like `close_active_tab` but checks for a running child first.
     pub(crate) fn try_close_active_tab(&mut self, event_loop: &ActiveEventLoop) {
         if self.has_running_child() {
+            self.cancel_ime_composition(Some(event_loop));
             self.confirm_close = Some(ConfirmClose::ActiveTab);
             self.force_full_redraw = true;
             self.mark_dirty(event_loop);
@@ -764,6 +771,10 @@ impl App {
         let Some(&id) = self.tab_order.get(pos) else {
             return;
         };
+        if self.tab_rename.as_ref().is_some_and(|(tid, _)| *tid == id) {
+            self.tab_rename = None;
+        }
+        self.cancel_ime_composition(Some(event_loop));
         let was_active = id == self.active_id;
         self.tab_order.remove(pos);
 
