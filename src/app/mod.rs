@@ -954,6 +954,11 @@ pub struct App {
     /// state lets `render()` force one full rebuild on the transition so no
     /// stale rows linger.
     was_alt_screen: bool,
+    /// Consecutive transient surface acquisition errors (`Outdated`/`Timeout`/
+    /// `Validation`) without a successful frame present. Capped so a
+    /// persistently broken display/surface cannot spin `request_redraw()` at
+    /// 100% CPU; resets to `0` on the next successful frame or external event.
+    consecutive_surface_errors: u8,
 
     // --- Real-GUI chrome layer (immediate-mode; see src/gui.rs). ---
     /// The widget currently latched by a left-button press, carried across frames

@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1014,6 +1014,11 @@ pub struct Pty {
     /// update instead of being lost when an unrelated mid-bracket render (cursor
     /// blink, focus change, cursor trail) consumes it.
     pub sync_active: Arc<AtomicBool>,
+    /// Last scrollback `history_size()` observed while holding `term.lock()`.
+    /// Shared between `Pty::resize` (UI thread) and `run_loop` (PTY thread),
+    /// always accessed under `term.lock()`, so resize reflows never race
+    /// concurrent PTY output to shift inline-image placements spuriously.
+    last_history: Arc<AtomicUsize>,
     /// PID of the spawned shell process. Used to read `/proc/<shell_pid>/cwd`
     /// and the tty foreground pgid for the pane header and status bar.
     pub shell_pid: u32,
@@ -1344,6 +1349,7 @@ impl Pty {
         let prompts = Arc::new(Mutex::new(PromptTracker::new()));
         let overline = Arc::new(Mutex::new(overline::OverlineTracker::new()));
         let sync_active = Arc::new(AtomicBool::new(false));
+        let last_history = Arc::new(AtomicUsize::new(0));
 
         let loop_term = term.clone();
         let loop_poller = poller.clone();
@@ -1351,6 +1357,7 @@ impl Pty {
         let loop_prompts = prompts.clone();
         let loop_overline = overline.clone();
         let loop_sync_active = sync_active.clone();
+        let loop_last_history = last_history.clone();
         // 256 KiB stack: the PTY read/parse loop has no deep recursion (only a
         // fixed read buffer + a handful of local variables), so the default
         // 8 MiB OS stack is wasteful. See `r#loop::PTY_THREAD_STACK`.
@@ -1368,6 +1375,7 @@ impl Pty {
                     loop_prompts,
                     loop_overline,
                     loop_sync_active,
+                    loop_last_history,
                 );
             })?;
 
@@ -1383,6 +1391,7 @@ impl Pty {
             prompts,
             overline,
             sync_active,
+            last_history,
             shell_pid,
             shell_comm,
             pane_info,
@@ -1428,10 +1437,16 @@ impl Pty {
     /// Inform the PTY + terminal of a new grid size.
     pub fn resize(&self, cols: usize, rows: usize, cell_width: u16, cell_height: u16) {
         let window_size = build_window_size(cols, rows, cell_width, cell_height);
-        // Resize `Term` BEFORE sending `LoopMsg::Resize` so the PTY thread's
-        // `last_history` snapshot and any immediate SIGWINCH redraw from the
-        // child always observe the new grid dimensions.
-        self.term.lock().resize(GridSize { cols, rows });
+        // Resize `Term` and update `last_history` atomically under `term.lock()`
+        // BEFORE sending `LoopMsg::Resize`, so concurrent PTY output can never
+        // misinterpret reflowed scrollback growth as new lines scrolled and
+        // any immediate SIGWINCH redraw always parses into the new dimensions.
+        {
+            let mut term = self.term.lock();
+            term.resize(GridSize { cols, rows });
+            self.last_history
+                .store(term.grid().history_size(), Ordering::Relaxed);
+        }
         self.send(LoopMsg::Resize(window_size));
     }
 

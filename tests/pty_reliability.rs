@@ -32,6 +32,7 @@ use glassy::config::{KeyAction, Platform, parse_settings_str};
 use glassy::input::{KittyFlags, ModifyOtherKeys, encode_key_parts};
 use glassy::pty::scan::{
     clears_screen, scan_has_blink_sgr, scan_modify_other_keys, scan_sgr_pixel_1016, scan_sync_2026,
+    scan_sync_2026_state,
 };
 use glassy::pty::{
     EventProxy, PaneInfo, Pty, ScrollbackBackgroundPolicy, UserEvent,
@@ -618,6 +619,7 @@ fn startup_concurrent_pty_spawns_are_race_free_on_macos() {
 
 #[test]
 fn startup_retina_chrome_inset_and_grid_for_math() {
+    let size = PhysicalSize::new(2000, 1200);
     #[cfg(target_os = "macos")]
     {
         assert_eq!(App::chrome_top_inset_for(false, 1.0), 28.0);
@@ -630,7 +632,6 @@ fn startup_retina_chrome_inset_and_grid_for_math() {
         // 2x Retina window: 2000x1200 physical px, cell 16x32, pad_x=16, pad_y=16.
         // With the correct 56px inset: floor((1200 - 16 - 56) / 32) = 35 rows.
         // With the old buggy 1.0x fallback (28px): floor((1200 - 16 - 28) / 32) = 36 rows (clipped!).
-        let size = PhysicalSize::new(2000, 1200);
         let (_, rows_2x) = App::grid_for(
             size,
             16.0,
@@ -652,6 +653,13 @@ fn startup_retina_chrome_inset_and_grid_for_math() {
         assert_eq!(rows_2x, 35);
         assert_eq!(rows_1x_bug, 36);
         assert!(rows_2x < rows_1x_bug);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(App::chrome_top_inset_for(false, 2.0), 0.0);
+        assert_eq!(App::chrome_left_inset_for(false, 2.0), 0.0);
+        let (cols, rows) = App::grid_for(size, 16.0, 32.0, 16.0, 16.0, false, 0.0);
+        assert_eq!((cols, rows), (124, 37));
     }
 }
 
@@ -1268,12 +1276,14 @@ fn unicode_live_pty_combining_cjk_zwj_osc7_and_coretext_rasterize() {
     overrides.insert("LANG".into(), "en_US.UTF-8".into());
     overrides.insert("LC_CTYPE".into(), "en_US.UTF-8".into());
 
+    // Use POSIX octal escapes (\314\201 = U+0301, \342\200\215 = U+200D) so this
+    // works identically in Ubuntu dash (/bin/sh) as well as macOS /bin/sh.
     let mut sess = SyntheticPty::spawn(
         &env,
         "/bin/sh",
         &[
             "-c",
-            "printf 'UNI:café e\\xcc\\x81 漢字 ┌─┐ 🚀 👍🏽 🇯🇵 🏳️\\xe2\\x80\\x8d⚧️\\nUNI_DONE\\n'",
+            "printf 'UNI:café e\\314\\201 漢字 ┌─┐ 🚀 👍🏽 🇯🇵 🏳️\\342\\200\\215⚧️\\nUNI_DONE\\n'",
         ],
         100,
         24,
@@ -1336,70 +1346,95 @@ fn unicode_live_pty_combining_cjk_zwj_osc7_and_coretext_rasterize() {
         );
     }
 
-    // Exercise real font/text rasterizer (CoreText + cosmic-text on macOS).
-    let (mut text, _metrics) = Text::load(None, 24.0, &[]).expect("load system monospace font");
-    let ascii = text.rasterize('A', false, false);
-    assert!(ascii.iter().any(|g| g.width > 0 && g.height > 0));
-    let cjk = text.rasterize('漢', false, false);
-    assert!(cjk.iter().any(|g| g.width > 0 && g.height > 0));
-    let rocket = text.rasterize('🚀', false, false);
-    assert!(
-        rocket
-            .iter()
-            .any(|g| g.is_color && g.width > 0 && g.height > 0),
-        "🚀 should rasterize as color emoji"
-    );
-    let zwj = text.rasterize_cluster("🏳️\u{200d}⚧️", false, false);
-    assert!(
-        zwj.iter().any(|g| g.width > 0 && g.height > 0),
-        "ZWJ cluster should rasterize non-empty glyph(s)"
-    );
-    // Flat presentation gate: default-text symbol without VS16 must NOT render color.
-    let gear = text.rasterize('⚙', false, false);
-    assert!(
-        gear.iter().any(|g| g.width > 0 && g.height > 0) && gear.iter().all(|g| !g.is_color),
-        "plain ⚙ without VS16 must stay monochrome"
-    );
+    // Exercise real font/text rasterizer (CoreText + cosmic-text on macOS; fontconfig on Linux).
+    if let Ok((mut text, _metrics)) = Text::load(None, 24.0, &[]) {
+        let ascii = text.rasterize('A', false, false);
+        assert!(ascii.iter().any(|g| g.width > 0 && g.height > 0));
+        let cjk = text.rasterize('漢', false, false);
+        assert!(cjk.iter().any(|g| g.width > 0 && g.height > 0));
+        if cfg!(target_os = "macos") || text.has_emoji_font() {
+            let rocket = text.rasterize('🚀', false, false);
+            assert!(
+                rocket
+                    .iter()
+                    .any(|g| g.is_color && g.width > 0 && g.height > 0),
+                "🚀 should rasterize as color emoji when emoji font is present"
+            );
+        }
+        let zwj = text.rasterize_cluster("🏳️\u{200d}⚧️", false, false);
+        assert!(
+            zwj.iter().any(|g| g.width > 0 && g.height > 0),
+            "ZWJ cluster should rasterize non-empty glyph(s)"
+        );
+        // Flat presentation gate: default-text symbol without VS16 must NOT render color.
+        let gear = text.rasterize('⚙', false, false);
+        assert!(
+            gear.iter().any(|g| g.width > 0 && g.height > 0) && gear.iter().all(|g| !g.is_color),
+            "plain ⚙ without VS16 must stay monochrome"
+        );
+    } else if cfg!(target_os = "macos") {
+        panic!("system monospace font must load on macOS");
+    }
 
-    // Verify real `shell-integration/glassy.zsh` OSC 7 in a non-ASCII UTF-8 directory.
+    // Verify real shell-integration OSC 7 in a non-ASCII UTF-8 directory:
+    // test glassy.bash on all Unix platforms, plus glassy.zsh whenever /bin/zsh exists (always on macOS).
     let unicode_dir = env.root.join("café-日本語");
     std::fs::create_dir_all(&unicode_dir).unwrap();
-    let zsh_integration =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("shell-integration/glassy.zsh");
-    let mut z_overrides = HashMap::new();
-    z_overrides.insert("LANG".into(), "en_US.UTF-8".into());
-    z_overrides.insert("LC_CTYPE".into(), "en_US.UTF-8".into());
-    let zsh_cmd = format!(
-        "source '{}'; __glassy_precmd; printf 'OSC7_SENT\\n'",
-        zsh_integration.display()
+    let expected_canon = std::fs::canonicalize(&unicode_dir).unwrap_or(unicode_dir.clone());
+
+    let verify_shell_osc7 = |shell: &str, args: &[&str], label: &str| {
+        let mut s_overrides = HashMap::new();
+        s_overrides.insert("LANG".into(), "en_US.UTF-8".into());
+        s_overrides.insert("LC_CTYPE".into(), "en_US.UTF-8".into());
+        let mut ss = SyntheticPty::spawn(
+            &env,
+            shell,
+            args,
+            80,
+            24,
+            200,
+            "",
+            Some(unicode_dir.clone()),
+            s_overrides,
+        );
+        assert!(ss.wait_for_text("OSC7_SENT", Duration::from_secs(5)));
+        assert!(ss.wait_for_exit(Duration::from_secs(5)));
+        let got_cwd = ss.events.iter().find_map(|ev| match ev {
+            UserEvent::Cwd(_, p) => Some(p.clone()),
+            _ => None,
+        });
+        let got_canon = got_cwd
+            .as_ref()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .or(got_cwd);
+        assert_eq!(
+            got_canon,
+            Some(expected_canon.clone()),
+            "OSC 7 from {label} must preserve non-ASCII UTF-8 CWD"
+        );
+    };
+
+    let bash_integration =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("shell-integration/glassy.bash");
+    let bash_cmd = format!(
+        "source '{}'; __glassy_osc7; printf 'OSC7_SENT\\n'",
+        bash_integration.display()
     );
-    let mut zsess = SyntheticPty::spawn(
-        &env,
-        "/bin/zsh",
-        &["-f", "-c", &zsh_cmd],
-        80,
-        24,
-        200,
-        "",
-        Some(unicode_dir.clone()),
-        z_overrides,
+    verify_shell_osc7(
+        "/bin/bash",
+        &["--noprofile", "--norc", "-c", &bash_cmd],
+        "glassy.bash",
     );
-    assert!(zsess.wait_for_text("OSC7_SENT", Duration::from_secs(5)));
-    assert!(zsess.wait_for_exit(Duration::from_secs(5)));
-    let got_cwd = zsess.events.iter().find_map(|ev| match ev {
-        UserEvent::Cwd(_, p) => Some(p.clone()),
-        _ => None,
-    });
-    let expected_canon = std::fs::canonicalize(&unicode_dir).unwrap_or(unicode_dir);
-    let got_canon = got_cwd
-        .as_ref()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .or(got_cwd);
-    assert_eq!(
-        got_canon,
-        Some(expected_canon),
-        "OSC 7 from shell-integration/glassy.zsh must preserve non-ASCII UTF-8 CWD"
-    );
+
+    if Path::new("/bin/zsh").exists() || cfg!(target_os = "macos") {
+        let zsh_integration =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("shell-integration/glassy.zsh");
+        let zsh_cmd = format!(
+            "source '{}'; __glassy_precmd; printf 'OSC7_SENT\\n'",
+            zsh_integration.display()
+        );
+        verify_shell_osc7("/bin/zsh", &["-f", "-c", &zsh_cmd], "glassy.zsh");
+    }
 }
 
 // =============================================================================
@@ -1575,10 +1610,19 @@ fn stability_sync_2026_latch_timeout_alt_screen_and_issue_20_defaults() {
         "sync_active must clear after SYNC_TIMEOUT"
     );
 
-    // 2) Combined DECSET `\x1b[?1004;2026h` .. `\x1b[?1004;2026l` closes cleanly.
+    // 2) Combined DECSET `\x1b[?1004;2026h` .. `\x1b[?1004;2026l` AND repeated
+    //    `?2026h\x1b[?2026h...\x1b[?2026l` close immediately (DECSET 2026 is a
+    //    boolean mode, not a reference-counted stack).
     sess.send_line("printf '\\033[?1004;2026hSYNC_COMBINED\\033[?1004;2026l\\n'");
     assert!(sess.wait_for_text("SYNC_COMBINED", Duration::from_secs(5)));
     assert!(!sess.pty.sync_active.load(Ordering::Acquire));
+
+    sess.send_line("printf '\\033[?2026h\\033[?2026hSYNC_DOUBLE_OPEN\\033[?2026l\\n'");
+    assert!(sess.wait_for_text("SYNC_DOUBLE_OPEN", Duration::from_secs(5)));
+    assert!(
+        !sess.pty.sync_active.load(Ordering::Acquire),
+        "single ?2026l must close repeated ?2026h immediately"
+    );
 
     // 3) Alt screen enter (`?1049h`) & leave (`?1049l`) preserves primary screen.
     sess.send_line("printf 'PRIMARY_LINE\\n\\033[?1049hALT_CONTENT'");
@@ -1627,9 +1671,15 @@ fn stability_vt_scanners_no_false_positives_and_adversarial_inputs() {
         );
     }
 
-    // 2) Combined DECSET 2026 & 1016.
+    // 2) Combined DECSET 2026 & 1016, plus stream-order boolean state semantics.
     assert_eq!(scan_sync_2026(b"\x1b[?1004;2026h"), (1, 0));
     assert_eq!(scan_sync_2026(b"\x1b[?2026;1004l"), (0, 1));
+    assert_eq!(
+        scan_sync_2026_state(b"\x1b[?2026h\x1b[?2026h\x1b[?2026l"),
+        Some(false)
+    );
+    assert_eq!(scan_sync_2026_state(b"\x1b[?2026l\x1b[?2026h"), Some(true));
+    assert_eq!(scan_sync_2026_state(b"plain"), None);
     assert_eq!(scan_sgr_pixel_1016(b"\x1b[?1000;1006;1016h"), Some(true));
     assert_eq!(scan_sgr_pixel_1016(b"\x1b[?1000;1006;1016l"), Some(false));
 
@@ -1757,13 +1807,16 @@ fn stability_high_throughput_output_and_large_paste_no_deadlock() {
 #[test]
 fn stability_headless_wgpu_metal_device_and_shader_validation() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: None,
         force_fallback_adapter: false,
         ..Default::default()
-    }))
-    .expect("headless wgpu adapter should be available on macOS");
+    })) {
+        Ok(a) => a,
+        Err(_) if !cfg!(target_os = "macos") => return,
+        Err(e) => panic!("headless Metal wgpu adapter must be available on macOS: {e}"),
+    };
 
     let (device, _queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))

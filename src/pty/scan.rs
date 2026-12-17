@@ -98,6 +98,44 @@ fn parse_dec_private_csi(bytes: &[u8], start: usize) -> (usize, Option<u8>, Vec<
     (j, None, params)
 }
 
+/// Scan a VT byte run for DECSET/DECRST 2026 (synchronized output) and return
+/// the *final* mode state observed in stream order:
+/// - `Some(true)` if the last 2026 sequence was `?2026h` (begin),
+/// - `Some(false)` if the last 2026 sequence was `?2026l` (end),
+/// - `None` if no 2026 sequence appeared.
+///
+/// DECSET 2026 is a boolean terminal mode (not a reference-counted stack), so
+/// repeated `?2026h` followed by a single `?2026l` ends synchronized output,
+/// and `?2026l` followed by `?2026h` leaves it open.
+pub fn scan_sync_2026_state(bytes: &[u8]) -> Option<bool> {
+    let mut state: Option<bool> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'[') && bytes.get(i + 2) == Some(&b'?') {
+            let (next_i, final_byte, params) = parse_dec_private_csi(bytes, i + 3);
+            if matches!(final_byte, Some(b'h') | Some(b'l')) {
+                for p in params {
+                    if p == 2026 {
+                        state = match final_byte {
+                            Some(b'h') => Some(true),
+                            Some(b'l') => Some(false),
+                            _ => state,
+                        };
+                    }
+                }
+            }
+            i = next_i;
+            continue;
+        }
+        i += 1;
+    }
+    state
+}
+
 /// Scan a VT byte run for DECSET/DECRST 2026 (synchronized output).
 /// Returns `(begin_count, end_count)` of `?2026h` / `?2026l` sequences found,
 /// including combined DECSET forms like `\x1b[?1004;2026h`.

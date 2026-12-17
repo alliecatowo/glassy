@@ -1390,14 +1390,27 @@ impl App {
         // we built may not have reached the GPU, so re-arm a full rebuild and ask
         // for another frame — otherwise that content stays missing until the next
         // resize. (Root cause of the "blank until you resize" reports.)
-        if let Err(err) = renderer.render() {
-            if err == SurfaceError::DeviceLost {
+        match renderer.render() {
+            Ok(()) => {
+                self.consecutive_surface_errors = 0;
+            }
+            Err(SurfaceError::DeviceLost) => {
                 log::error!("GPU device lost; skipping further redraw retries");
-            } else {
-                log::debug!("frame dropped, forcing full repaint next frame: {err:?}");
+            }
+            Err(err) => {
+                self.consecutive_surface_errors = self.consecutive_surface_errors.saturating_add(1);
                 self.force_full_redraw = true;
-                if let Some(w) = &self.window {
-                    w.request_redraw();
+                if self.consecutive_surface_errors <= 3 {
+                    log::debug!("frame dropped, forcing full repaint next frame: {err:?}");
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                } else {
+                    log::warn!(
+                        "surface error persisted across {} consecutive frames ({err:?}); \
+                         pausing automatic redraw retries until next resize/event",
+                        self.consecutive_surface_errors
+                    );
                 }
             }
         }

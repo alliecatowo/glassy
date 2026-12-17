@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::num::NonZeroUsize;
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -123,6 +123,7 @@ pub(crate) fn run_loop(
     prompts: Arc<Mutex<PromptTracker>>,
     overline: Arc<Mutex<crate::pty::overline::OverlineTracker>>,
     sync_active: Arc<AtomicBool>,
+    last_history: Arc<AtomicUsize>,
 ) {
     let mut processor: Processor = Processor::new();
     let mut tap = crate::image::StreamTap::new();
@@ -152,24 +153,20 @@ pub(crate) fn run_loop(
 
     let mut events = Events::with_capacity(NonZeroUsize::new(PTY_POLL_EVENTS_CAP).unwrap());
     let mut buf = vec![0u8; PTY_READ_BUF];
-    // Scrollback length after the last processed run: growth means the text
-    // scrolled, so inline-image placements must move up with it.
-    let mut last_history: usize = 0;
     let mut last_alt = false;
     // Set true only on the paths that actually mean the child is gone (EOF / read
-    // error). A transient poller error or a UI-initiated shutdown must NOT report
-    // a child exit, which would wrongly close the session.
+    // error / SIGCHLD ChildEvent::Exited). A transient poller error or a UI-initiated
+    // shutdown must NOT report a child exit, which would wrongly close the session.
     let mut child_exited = false;
 
     // ---- Synchronized output state (DECSET 2026) --------------------------------
-    // `sync_depth > 0` means the application has opened a synchronized-output
-    // bracket (`?2026h`) without a matching close (`?2026l`). We suppress the UI
-    // Wakeup while depth > 0, emitting it only when the bracket closes or when
-    // `sync_deadline` elapses (hard cap to avoid stalling the UI indefinitely).
-    let mut sync_depth: u32 = 0;
+    // `sync_open` reflects the boolean DECSET 2026 mode (`?2026h` = true, `?2026l`
+    // = false), reconciled with vte's own internal sync buffer so even escape
+    // sequences split across reads are handled accurately.
+    let mut sync_open = false;
     let mut sync_deadline: Option<Instant> = None;
-    // Tracks whether any terminal data was processed in the current sync bracket
-    // (so we know whether to send a Wakeup when the bracket closes).
+    // Tracks whether any terminal data was processed while synchronized output
+    // was active (so we emit Wakeup once the bracket closes or times out).
     let mut sync_pending_wakeup = false;
     // ---- End sync state ---------------------------------------------------------
 
@@ -201,7 +198,7 @@ pub(crate) fn run_loop(
         // by our DECSET 2026 scanner or by vte's internal sync buffer), wake at
         // the earliest deadline so we never stall the UI or trap buffered bytes.
         let now = Instant::now();
-        let glassy_deadline = if sync_depth > 0 { sync_deadline } else { None };
+        let glassy_deadline = if sync_open { sync_deadline } else { None };
         let vte_deadline = processor.sync_timeout().sync_timeout();
         let next_deadline = match (glassy_deadline, vte_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -220,7 +217,7 @@ pub(crate) fn run_loop(
         // unclosed `?2026h` would stay trapped invisible!), clear sync_active,
         // and wake the UI.
         let now = Instant::now();
-        let glassy_expired = sync_depth > 0 && sync_deadline.is_some_and(|d| now >= d);
+        let glassy_expired = sync_open && sync_deadline.is_some_and(|d| now >= d);
         let vte_expired = processor
             .sync_timeout()
             .sync_timeout()
@@ -234,15 +231,16 @@ pub(crate) fn run_loop(
                     .mode()
                     .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
                 let hist = t.grid().history_size();
+                let prev_hist = last_history.load(Ordering::Relaxed);
                 if alt != last_alt {
                     last_alt = alt;
-                } else if hist > last_history {
-                    images.lock().scrolled(hist - last_history, hist);
+                } else if hist > prev_hist {
+                    images.lock().scrolled(hist - prev_hist, hist);
                 }
-                last_history = hist;
+                last_history.store(hist, Ordering::Relaxed);
                 flushed_vte = true;
             }
-            sync_depth = 0;
+            sync_open = false;
             sync_deadline = None;
             sync_active.store(false, Ordering::Release);
             if sync_pending_wakeup || flushed_vte {
@@ -257,8 +255,6 @@ pub(crate) fn run_loop(
                 Ok(LoopMsg::Input(b)) => pending_input.push(b),
                 Ok(LoopMsg::Resize(ws)) => {
                     pty.on_resize(ws);
-                    // Reflow changes the scrollback length without scrolling text.
-                    last_history = term.lock().grid().history_size();
                 }
                 Ok(LoopMsg::Shutdown) => {
                     child_exited = false;
@@ -346,25 +342,24 @@ pub(crate) fn run_loop(
                                         }
 
                                         // ---- Synchronized output interception ------------
-                                        // Scan for ?2026h (begin) and ?2026l (end) before
-                                        // feeding to the parser. The bytes still go to
-                                        // alacritty (which handles DECSET/DECRST for its own
-                                        // purposes; 2026 is unknown to it and ignored).
-                                        let (begin_count, end_count) = scan::scan_sync_2026(&bytes);
-                                        if begin_count > 0 {
-                                            if sync_depth == 0 {
-                                                // Arm the deadline on the first open.
-                                                sync_deadline = Some(Instant::now() + SYNC_TIMEOUT);
+                                        // Track boolean DECSET 2026 state (`?2026h` / `?2026l`)
+                                        // in stream order. Reconciled below with vte's own
+                                        // internal sync buffer (`processor.sync_timeout()`).
+                                        match scan::scan_sync_2026_state(&bytes) {
+                                            Some(true) => {
+                                                if !sync_open {
+                                                    sync_deadline =
+                                                        Some(Instant::now() + SYNC_TIMEOUT);
+                                                }
+                                                sync_open = true;
+                                                sync_active.store(true, Ordering::Release);
                                             }
-                                            sync_depth = sync_depth.saturating_add(begin_count);
-                                            sync_active.store(true, Ordering::Release);
-                                        }
-                                        if end_count > 0 {
-                                            sync_depth = sync_depth.saturating_sub(end_count);
-                                            if sync_depth == 0 {
+                                            Some(false) => {
+                                                sync_open = false;
                                                 sync_deadline = None;
                                                 sync_active.store(false, Ordering::Release);
                                             }
+                                            None => {}
                                         }
 
                                         // A full screen erase (CSI 2J / 3J) or terminal
@@ -404,14 +399,25 @@ pub(crate) fn run_loop(
                                         } else {
                                             processor.advance(&mut *term, &bytes);
                                         }
-                                        // If our scanner saw the matching `?2026l`
-                                        // (including combined forms like `?1004;2026l`
-                                        // that vte's literal ESU matcher skips), flush
-                                        // vte's internal sync buffer immediately.
-                                        if sync_depth == 0
-                                            && processor.sync_timeout().sync_timeout().is_some()
-                                        {
-                                            processor.stop_sync(&mut *term);
+                                        // Reconcile with vte's internal sync buffer:
+                                        // 1) If our scanner saw `?2026l` (including combined
+                                        //    forms like `?1004;2026l` that vte's literal ESU
+                                        //    matcher skips), flush vte immediately.
+                                        // 2) If vte entered sync via a `?2026h` split across
+                                        //    two reads that our single-chunk scanner couldn't
+                                        //    see, mirror that into `sync_open` / `sync_active`.
+                                        let vte_in_sync =
+                                            processor.sync_timeout().sync_timeout().is_some();
+                                        if !sync_open && vte_in_sync {
+                                            if scan::scan_sync_2026_state(&bytes) == Some(false) {
+                                                processor.stop_sync(&mut *term);
+                                            } else {
+                                                sync_open = true;
+                                                sync_deadline.get_or_insert_with(|| {
+                                                    Instant::now() + SYNC_TIMEOUT
+                                                });
+                                                sync_active.store(true, Ordering::Release);
+                                            }
                                         }
                                         // Text that scrolled into history carries its
                                         // inline images with it.
@@ -421,12 +427,13 @@ pub(crate) fn run_loop(
                                             alacritty_terminal::term::TermMode::ALT_SCREEN,
                                         );
                                         let hist = term.grid().history_size();
+                                        let prev_hist = last_history.load(Ordering::Relaxed);
                                         if alt != last_alt {
                                             last_alt = alt;
-                                        } else if hist > last_history {
-                                            images.lock().scrolled(hist - last_history, hist);
+                                        } else if hist > prev_hist {
+                                            images.lock().scrolled(hist - prev_hist, hist);
                                         }
-                                        last_history = hist;
+                                        last_history.store(hist, Ordering::Relaxed);
                                         did_process = true;
                                     }
                                     crate::image::TapEvent::Display(p) => {
@@ -545,19 +552,21 @@ pub(crate) fn run_loop(
                             // bracket. Inside the bracket, set `sync_pending_wakeup` so the
                             // wakeup is sent when the bracket closes (or times out).
                             if did_process {
-                                if sync_depth == 0 {
+                                if !sync_open {
                                     EventListener::send_event(&proxy, Event::Wakeup);
                                 } else {
                                     sync_pending_wakeup = true;
                                 }
                             }
                         }
-                        Err(ref e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                            ) =>
-                        {
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                            // Transient EINTR: retry if we are draining after child exit.
+                            if saw_child_exit {
+                                continue;
+                            }
+                            got_eof_or_err = true;
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             got_eof_or_err = true;
                         }
                         Err(_) => {

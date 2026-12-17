@@ -725,14 +725,27 @@ impl App {
         // the incremental path; the drop-frame branch below re-arms it on error.
         self.force_full_redraw = false;
         self.tab_bar_key = Some(new_tab_key);
-        if let Err(err) = renderer.render_multi() {
-            if err == SurfaceError::DeviceLost {
+        match renderer.render_multi() {
+            Ok(()) => {
+                self.consecutive_surface_errors = 0;
+            }
+            Err(SurfaceError::DeviceLost) => {
                 log::error!("GPU device lost; skipping further split redraw retries");
-            } else {
-                log::debug!("split frame dropped: {err:?}");
+            }
+            Err(err) => {
+                self.consecutive_surface_errors = self.consecutive_surface_errors.saturating_add(1);
                 self.force_full_redraw = true;
-                if let Some(w) = &self.window {
-                    w.request_redraw();
+                if self.consecutive_surface_errors <= 3 {
+                    log::debug!("split frame dropped: {err:?}");
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                } else {
+                    log::warn!(
+                        "split surface error persisted across {} consecutive frames ({err:?}); \
+                         pausing automatic redraw retries until next resize/event",
+                        self.consecutive_surface_errors
+                    );
                 }
             }
         }
