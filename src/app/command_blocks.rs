@@ -579,8 +579,8 @@ impl App {
     }
 
     /// Paint command-block overlays: the opt-in card chrome band behind each
-    /// finished block, the dim + "… N lines hidden" summary for each folded
-    /// output range, and the right-aligned exit-status/duration badge (with a
+    /// finished block, the opaque summary bar + recessed scrim for each folded
+    /// output range, and the right-aligned exit-status/duration badge chip (or
     /// fold caret) on each visible finished prompt row. Associated fn (no
     /// `&self`) so it composes with the caller's live `&mut Renderer` borrow.
     pub(crate) fn paint_command_blocks(
@@ -609,28 +609,22 @@ impl App {
         };
         let rail_reserve = rail_span.map(|(_, rw)| rw + 2.0).unwrap_or(0.0);
         let caret_placement = fold_caret_placement_with_rail(pad_l, cw, rail_reserve);
+        let palette = cards_visual_palette(color::default_bg(), color::default_fg());
 
-        // 0) Card chrome bands (`command_blocks = cards`): a subtle glass tint
-        //    across the block's width plus a colored left rail, painted first so
-        //    the fold-dim scrim and badge text (below) still read cleanly on top.
-        //    These composite over already-rendered glyphs (this pass runs after
-        //    the cell/text pass), so the tint alpha is kept low enough that text
-        //    stays fully legible — the same trick the fold dim scrim already
-        //    relies on, just much subtler.
+        // 0) Card chrome bands (`command_blocks = cards`): a restrained theme-derived
+        //    tint (`[fg, alpha]`) plus a 1px top separator hairline and exit-colored
+        //    left rail, painted first so fold overlays and badges read cleanly on top.
         for band in bands {
             if band.start_vp >= rows {
                 continue;
             }
             let y0 = band.start_vp as f32 * chh + pad_t + goy;
-            let h = (band.end_vp.min(rows) - band.start_vp) as f32 * chh;
+            let h = band.end_vp.min(rows).saturating_sub(band.start_vp) as f32 * chh;
             if h <= 0.0 {
                 continue;
             }
-            // Theme-derived tint (never a hardcoded white): the same elevation
-            // math the GUI's own raised-surface fills use, at a much lower
-            // alpha since this sits over live terminal text rather than chrome.
-            let tint = gui::glass_elevate(color::default_bg(), 0.10);
-            renderer.push_overlay_px(pad_l, y0, grid_w, h, [tint[0], tint[1], tint[2], 0.10]);
+            renderer.push_overlay_px(pad_l, y0, grid_w, h, palette.card_fill);
+            renderer.push_overlay_px(pad_l, y0.round(), grid_w, 1.0, palette.card_hairline);
             // Left accent rail strictly inside the left margin (never overlapping
             // column 0 glyphs), colored by exit status so card + badge read as one.
             if let Some((rx, rw)) = rail_span {
@@ -639,38 +633,52 @@ impl App {
                     y0,
                     rw,
                     h,
-                    [band.accent[0], band.accent[1], band.accent[2], 0.55],
+                    [
+                        band.accent[0],
+                        band.accent[1],
+                        band.accent[2],
+                        palette.rail_alpha,
+                    ],
                 );
             }
         }
 
-        // 1) Folded output ranges: dim the body and stamp a summary bar on the
-        //    first hidden row so the block reads as collapsed.
+        // 1) Folded output ranges: opaque summary bar over the first hidden row
+        //    (masking underlying row-0 glyphs completely) plus a calm background
+        //    scrim and bottom hairline over any remaining hidden rows.
         for fr in folds {
             if fr.start_vp >= rows {
                 continue;
             }
+            let end_vp = fr.end_vp.min(rows);
             let y0 = fr.start_vp as f32 * chh + pad_t + goy;
-            let h = (fr.end_vp.min(rows) - fr.start_vp) as f32 * chh;
+            let h = end_vp.saturating_sub(fr.start_vp) as f32 * chh;
             if h <= 0.0 {
                 continue;
             }
-            // The first row replaces real glyphs. A translucent scrim there
-            // would blend the command output into the summary (#97).
-            let bg = color::default_bg();
-            renderer.push_overlay_px(pad_l, y0, grid_w, chh, [bg[0], bg[1], bg[2], 1.0]);
-            if h > chh {
+            // The first row replaces real glyphs, so its bar is fully opaque;
+            // a translucent scrim would blend output into the summary (#97).
+            let summary_h = chh.min(h);
+            renderer.push_overlay_px(pad_l, y0, grid_w, summary_h, palette.fold_summary_bg);
+            if h > summary_h {
                 renderer.push_overlay_px(
                     pad_l,
-                    y0 + chh,
+                    y0 + summary_h,
                     grid_w,
-                    h - chh,
-                    [bg[0], bg[1], bg[2], 0.55],
+                    h - summary_h,
+                    palette.fold_body_scrim,
+                );
+                renderer.push_overlay_px(
+                    pad_l,
+                    (y0 + summary_h - 1.0).round(),
+                    grid_w,
+                    1.0,
+                    palette.fold_summary_hairline,
                 );
             }
             let (inset, summary) = fold_summary(fr.hidden_lines, cols);
             let tx = (pad_l + inset as f32 * cw).round();
-            renderer.push_overlay_glyph_px_str(tx, y0.round(), &summary, gui::fg_dim());
+            renderer.push_overlay_glyph_px_str(tx, y0.round(), &summary, palette.fold_summary_fg);
         }
 
         // 2) Exit-status badges and/or fold carets on each finished prompt row.
@@ -680,16 +688,31 @@ impl App {
             }
             let y = b.vp_row as f32 * chh + pad_t + goy;
             let plan = plan_prompt_row_render(&b.text, b.foldable, b.folded, caret_placement);
+            let caret_col = if b.folded {
+                palette.caret_folded_fg
+            } else {
+                palette.caret_fg
+            };
             if let Some((x, caret)) = plan.gutter_caret {
-                renderer.push_overlay_glyph_px(x, y.round(), caret, gui::fg_dim());
+                renderer.push_overlay_glyph_px(x, y.round(), caret, caret_col);
             }
             if let Some(right_text) = plan.right_text {
                 // Right-aligned badge or standalone caret inside the grid's right
-                // edge, clamped within the surface without crossing `pad_left`.
+                // edge, backed by a subtle rounded chip clamped within `[pad_l, sw]`.
                 let w = renderer.text_width_px(&right_text);
                 let bx = command_block_badge_x(pad_l, grid_w, sw as f32, w, cw);
+                let (cx, cy, cw_chip, ch_chip) =
+                    command_block_badge_chip_rect(bx, y, w, cw, chh, pad_l, sw as f32);
+                renderer.push_overlay_rrect_px(
+                    cx,
+                    cy,
+                    cw_chip,
+                    ch_chip,
+                    4.0,
+                    palette.badge_chip_bg,
+                );
                 let col = if plan.use_dim_color_for_right {
-                    gui::fg_dim()
+                    caret_col
                 } else {
                     b.color
                 };
@@ -702,6 +725,74 @@ impl App {
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
+
+/// Theme-derived visual tokens for command-block Cards, collapsed fold bars,
+/// fold body scrims, fold carets, and right-aligned badge/caret chips.
+///
+/// Every token is derived purely from the active theme's `(bg, fg)` pair so
+/// expanded Cards, collapsed summary bars, and badgeless fold carets maintain
+/// a calm, legible visual hierarchy on both dark and light themes without
+/// hardcoded grays or white-on-white clipping.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CardsVisualPalette {
+    /// Subtle overlay tint painted over expanded Cards (`[fg, alpha]`).
+    /// Composited over `bg`, this shifts the card surface calmly toward `fg`
+    /// while leaving default `fg` glyphs unshifted (`0%` contrast loss).
+    pub card_fill: [f32; 4],
+    /// 1px top hairline divider separating adjacent finished Cards.
+    pub card_hairline: [f32; 4],
+    /// Alpha applied to the left exit-status accent rail (`success`/`danger`).
+    pub rail_alpha: f32,
+    /// Fully opaque (`alpha = 1.0`) background for the first hidden row of a
+    /// folded command block, completely masking underlying row-0 glyphs so
+    /// there is zero overprint behind the fold summary label.
+    pub fold_summary_bg: [f32; 4],
+    /// 1px bottom hairline separating the fold summary bar from the dimmed
+    /// hidden body below when more than one hidden row is visible.
+    pub fold_summary_hairline: [f32; 4],
+    /// Foreground color for the `▸ N lines hidden` label on `fold_summary_bg`.
+    pub fold_summary_fg: [f32; 4],
+    /// Background-toned scrim composited over remaining hidden rows
+    /// (`start_vp + 1 .. end_vp`) so collapsed output calmly recedes.
+    pub fold_body_scrim: [f32; 4],
+    /// Foreground color for expanded fold carets (`▾`).
+    pub caret_fg: [f32; 4],
+    /// Foreground color for folded carets (`▸`).
+    pub caret_folded_fg: [f32; 4],
+    /// Subtle rounded chip fill painted immediately behind right-aligned
+    /// exit-status badges and narrow-gutter standalone fold carets.
+    pub badge_chip_bg: [f32; 4],
+}
+
+/// Derive a complete [`CardsVisualPalette`] from the active theme's `(bg, fg)`
+/// colors.
+pub fn cards_visual_palette(bg: [f32; 4], fg: [f32; 4]) -> CardsVisualPalette {
+    let is_light = color::luma(bg) > 0.5;
+    let summary_t = if is_light { 0.085 } else { 0.115 };
+    let fold_summary_bg = [
+        (bg[0] + (fg[0] - bg[0]) * summary_t).clamp(0.0, 1.0),
+        (bg[1] + (fg[1] - bg[1]) * summary_t).clamp(0.0, 1.0),
+        (bg[2] + (fg[2] - bg[2]) * summary_t).clamp(0.0, 1.0),
+        1.0,
+    ];
+    CardsVisualPalette {
+        card_fill: [fg[0], fg[1], fg[2], if is_light { 0.055 } else { 0.065 }],
+        card_hairline: [fg[0], fg[1], fg[2], if is_light { 0.12 } else { 0.14 }],
+        rail_alpha: if is_light { 0.72 } else { 0.65 },
+        fold_summary_bg,
+        fold_summary_hairline: [fg[0], fg[1], fg[2], if is_light { 0.14 } else { 0.16 }],
+        fold_summary_fg: [fg[0], fg[1], fg[2], if is_light { 1.0 } else { 0.92 }],
+        fold_body_scrim: [bg[0], bg[1], bg[2], 0.80],
+        caret_fg: [fg[0], fg[1], fg[2], if is_light { 0.88 } else { 0.85 }],
+        caret_folded_fg: [fg[0], fg[1], fg[2], 1.0],
+        badge_chip_bg: [
+            fold_summary_bg[0],
+            fold_summary_bg[1],
+            fold_summary_bg[2],
+            0.94,
+        ],
+    }
+}
 
 /// Keep the summary within the grid, dropping the inset before shortening it.
 fn fold_summary(lines: usize, cols: usize) -> (usize, String) {
@@ -783,6 +874,45 @@ pub fn command_block_badge_x(
     (pad_left + grid_w - badge_w - cell_w * 0.5)
         .min(surface_w - badge_w)
         .max(pad_left)
+}
+
+/// Compute the `(x, y, w, h)` pixel rectangle for the subtle rounded chip
+/// behind a right-aligned command-block badge or narrow-gutter fold caret.
+///
+/// Adds a horizontal pad `(cell_w * 0.4).round().max(4.0)` around
+/// `[bx, bx + text_w]` and a 1 px vertical inset inside the prompt row, while
+/// clamping horizontally within `[pad_left, surface_w]` so the chip never
+/// crosses into the left gutter/rail or clips past the right edge.
+pub fn command_block_badge_chip_rect(
+    bx: f32,
+    y: f32,
+    text_w: f32,
+    cell_w: f32,
+    cell_h: f32,
+    pad_left: f32,
+    surface_w: f32,
+) -> (f32, f32, f32, f32) {
+    if !bx.is_finite()
+        || !y.is_finite()
+        || !text_w.is_finite()
+        || !cell_w.is_finite()
+        || !cell_h.is_finite()
+        || !pad_left.is_finite()
+        || !surface_w.is_finite()
+    {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let left_bound = pad_left.max(0.0);
+    if text_w <= 0.0 || cell_h <= 0.0 || surface_w <= left_bound {
+        return (left_bound, y.round(), 0.0, 0.0);
+    }
+    let chip_pad = (cell_w * 0.4).round().max(4.0);
+    let x0 = (bx - chip_pad).floor().clamp(left_bound, surface_w);
+    let x1 = (bx + text_w + chip_pad).ceil().clamp(x0, surface_w);
+    let v_inset = if cell_h >= 4.0 { 1.0 } else { 0.0 };
+    let cy = (y + v_inset).round();
+    let ch = (cell_h - 2.0 * v_inset).max(0.0).round();
+    (x0, cy, x1 - x0, ch)
 }
 
 /// Apply live config-reload updates for `command_blocks`, `command_badges`, and
@@ -1546,5 +1676,369 @@ mod tests {
             false,
         ));
         assert!(!folds.any());
+    }
+
+    fn rgb_to_rgba(rgb: alacritty_terminal::vte::ansi::Rgb) -> [f32; 4] {
+        [
+            rgb.r as f32 / 255.0,
+            rgb.g as f32 / 255.0,
+            rgb.b as f32 / 255.0,
+            1.0,
+        ]
+    }
+
+    /// Exact premultiplied Porter-Duff source-over compositing matching
+    /// `Renderer::push_overlay_px` / `push_overlay_rrect_px` on the UNORM surface.
+    fn composite_over(src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
+        let a = src[3].clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        [
+            src[0] * a + dst[0] * inv,
+            src[1] * a + dst[1] * inv,
+            src[2] * a + dst[2] * inv,
+            a + dst[3] * inv,
+        ]
+    }
+
+    fn srgb_to_linear(channel: f32) -> f64 {
+        let c = f64::from(channel.clamp(0.0, 1.0));
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    /// WCAG 2.1 relative luminance for an sRGB color.
+    fn relative_luminance(rgba: [f32; 4]) -> f64 {
+        0.2126 * srgb_to_linear(rgba[0])
+            + 0.7152 * srgb_to_linear(rgba[1])
+            + 0.0722 * srgb_to_linear(rgba[2])
+    }
+
+    /// WCAG 2.1 contrast ratio in `[1.0, 21.0]`.
+    fn contrast_ratio(a: [f32; 4], b: [f32; 4]) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn max_rgb_delta_255(a: [f32; 4], b: [f32; 4]) -> f32 {
+        (a[0] - b[0])
+            .abs()
+            .max((a[1] - b[1]).abs())
+            .max((a[2] - b[2]).abs())
+            * 255.0
+    }
+
+    const REPRESENTATIVE_THEMES: &[&str] = &[
+        "tokyo-night",
+        "catppuccin-mocha",
+        "ayu-dark",
+        "nord",
+        "dracula",
+        "one-light",
+        "github-light",
+        "rose-pine-dawn",
+        "catppuccin-latte",
+        "gruvbox-light",
+    ];
+
+    const AAA_REPRESENTATIVE_THEMES: &[&str] = &[
+        "tokyo-night",
+        "catppuccin-mocha",
+        "ayu-dark",
+        "nord",
+        "dracula",
+        "one-light",
+        "github-light",
+        "gruvbox-light",
+    ];
+
+    #[test]
+    fn cards_visual_palette_surface_separation_and_live_text_contrast_across_themes() {
+        for &name in REPRESENTATIVE_THEMES {
+            let theme = crate::color::theme_by_name(name)
+                .unwrap_or_else(|| panic!("missing built-in theme {name}"));
+            let bg = rgb_to_rgba(theme.bg());
+            let fg = rgb_to_rgba(theme.fg());
+            let palette = cards_visual_palette(bg, fg);
+
+            // 1) Calm, restrained card surface separation over bg (never invisible
+            //    white-on-white clipping, never heavy/busy).
+            let card_surf = composite_over(palette.card_fill, bg);
+            let card_bg_contrast = contrast_ratio(card_surf, bg);
+            let card_bg_delta = max_rgb_delta_255(card_surf, bg);
+            assert!(
+                (1.07..=1.35).contains(&card_bg_contrast),
+                "{name}: card/bg contrast {card_bg_contrast:.3} outside [1.07, 1.35]"
+            );
+            assert!(
+                card_bg_delta >= 8.0,
+                "{name}: card/bg max RGB delta {card_bg_delta:.1}/255 must clearly beat legacy <=3"
+            );
+
+            // 2) Live default fg text over card_fill suffers 0% brightness/hue drift
+            //    and maintains strong WCAG contrast (>= 4.5 AA, >= 7.0 AAA on high-contrast
+            //    themes) while preserving >= 93.5% of cursor / ANSI chroma.
+            let fg_on_card = composite_over(palette.card_fill, fg);
+            let fg_drift = max_rgb_delta_255(fg_on_card, fg);
+            assert!(
+                fg_drift < 1e-3,
+                "{name}: default fg drifted by {fg_drift:.6}/255 under card_fill"
+            );
+            assert!(
+                1.0 - palette.card_fill[3] >= 0.935 - 1e-6,
+                "{name}: card_fill alpha {:.3} drops ANSI/cursor preservation below 93.5%",
+                palette.card_fill[3]
+            );
+            let fg_card_contrast = contrast_ratio(fg_on_card, card_surf);
+            assert!(
+                fg_card_contrast >= 4.5,
+                "{name}: fg/card contrast {fg_card_contrast:.2} < 4.5"
+            );
+            if AAA_REPRESENTATIVE_THEMES.contains(&name) {
+                assert!(
+                    fg_card_contrast >= 7.0,
+                    "{name}: fg/card contrast {fg_card_contrast:.2} < 7.0 (WCAG AAA)"
+                );
+            }
+        }
+
+        // Low-contrast Solarized dark & light themes: preserve clean surface separation
+        // without clipping and retain the vast majority of the theme's own fg/bg contrast.
+        for name in ["solarized-dark", "solarized-light"] {
+            let theme = crate::color::theme_by_name(name)
+                .unwrap_or_else(|| panic!("missing built-in theme {name}"));
+            let bg = rgb_to_rgba(theme.bg());
+            let fg = rgb_to_rgba(theme.fg());
+            let palette = cards_visual_palette(bg, fg);
+            let card_surf = composite_over(palette.card_fill, bg);
+            let fg_on_card = composite_over(palette.card_fill, fg);
+            let raw_contrast = contrast_ratio(fg, bg);
+            let card_bg_contrast = contrast_ratio(card_surf, bg);
+            let fg_card_contrast = contrast_ratio(fg_on_card, card_surf);
+            assert!(
+                (1.05..=1.35).contains(&card_bg_contrast),
+                "{name}: card/bg contrast {card_bg_contrast:.3} outside [1.05, 1.35]"
+            );
+            assert!(max_rgb_delta_255(card_surf, bg) >= 8.0);
+            assert!(max_rgb_delta_255(fg_on_card, fg) < 1e-3);
+            assert!(
+                fg_card_contrast >= raw_contrast * 0.85,
+                "{name}: fg/card {fg_card_contrast:.2} dropped too far below raw {raw_contrast:.2}"
+            );
+        }
+
+        // Universal invariants across all 60 built-in themes.
+        for entry in crate::color::BUILTIN_THEMES {
+            let bg = rgb_to_rgba(entry.theme.bg());
+            let fg = rgb_to_rgba(entry.theme.fg());
+            assert_eq!(
+                color::luma(bg) > 0.5,
+                entry.light,
+                "{}: luma classification must match registry light flag",
+                entry.canonical
+            );
+            let palette = cards_visual_palette(bg, fg);
+            let card_surf = composite_over(palette.card_fill, bg);
+            let fg_on_card = composite_over(palette.card_fill, fg);
+            assert!(
+                max_rgb_delta_255(card_surf, bg) >= 8.0,
+                "{}: card surface must stay clearly visible against bg",
+                entry.canonical
+            );
+            assert!(
+                contrast_ratio(card_surf, bg) <= 1.35,
+                "{}: card surface contrast must remain restrained",
+                entry.canonical
+            );
+            assert!(max_rgb_delta_255(fg_on_card, fg) < 1e-3);
+        }
+    }
+
+    #[test]
+    fn cards_visual_palette_fold_summary_opaque_zero_bleed_and_scrim_recession() {
+        for &name in REPRESENTATIVE_THEMES {
+            let theme = crate::color::theme_by_name(name)
+                .unwrap_or_else(|| panic!("missing built-in theme {name}"));
+            let bg = rgb_to_rgba(theme.bg());
+            let fg = rgb_to_rgba(theme.fg());
+            let palette = cards_visual_palette(bg, fg);
+            let card_surf = composite_over(palette.card_fill, bg);
+
+            // Opaque fold summary bar -> exact 0.0 bleed-through of underlying row-0 text.
+            assert_eq!(palette.fold_summary_bg[3], 1.0);
+            let summary_over_bg = composite_over(palette.fold_summary_bg, bg);
+            let summary_over_fg = composite_over(palette.fold_summary_bg, fg);
+            let summary_over_card_fg = composite_over(
+                palette.fold_summary_bg,
+                composite_over(palette.card_fill, fg),
+            );
+            assert_eq!(
+                max_rgb_delta_255(summary_over_bg, summary_over_fg),
+                0.0,
+                "{name}: hidden row-0 text must not bleed through opaque fold summary bar"
+            );
+            assert_eq!(
+                max_rgb_delta_255(summary_over_bg, summary_over_card_fg),
+                0.0
+            );
+
+            // Distinct elevation above both raw bg and expanded Cards.
+            let sum_bg_contrast = contrast_ratio(summary_over_bg, bg);
+            let sum_card_contrast = contrast_ratio(summary_over_bg, card_surf);
+            assert!(
+                sum_bg_contrast >= 1.12,
+                "{name}: fold_summary_bg/bg contrast {sum_bg_contrast:.3} < 1.12"
+            );
+            assert!(
+                sum_card_contrast >= 1.04,
+                "{name}: fold_summary_bg/card contrast {sum_card_contrast:.3} < 1.04"
+            );
+
+            // Readable fold summary label on the opaque bar.
+            let summary_fg = composite_over(palette.fold_summary_fg, summary_over_bg);
+            let summary_contrast = contrast_ratio(summary_fg, summary_over_bg);
+            assert!(
+                summary_contrast >= 4.5,
+                "{name}: fold_summary_fg contrast {summary_contrast:.2} < 4.5"
+            );
+
+            // Fold body scrim strongly dims remaining hidden rows (> 70% contrast reduction).
+            assert!(palette.fold_body_scrim[3] >= 0.75);
+            let dimmed_fg = composite_over(palette.fold_body_scrim, fg);
+            let orig_contrast = contrast_ratio(fg, bg);
+            let dimmed_contrast = contrast_ratio(dimmed_fg, bg);
+            let contrast_reduction = 1.0 - (dimmed_contrast - 1.0) / (orig_contrast - 1.0);
+            assert!(
+                contrast_reduction > 0.70,
+                "{name}: fold_body_scrim contrast reduction {:.1}% <= 70%",
+                contrast_reduction * 100.0
+            );
+        }
+
+        // Solarized dark/light + every built-in theme: zero bleed, calm elevation, > 70% dim.
+        for entry in crate::color::BUILTIN_THEMES {
+            let bg = rgb_to_rgba(entry.theme.bg());
+            let fg = rgb_to_rgba(entry.theme.fg());
+            let palette = cards_visual_palette(bg, fg);
+            assert_eq!(palette.fold_summary_bg[3], 1.0);
+            let summary_bg = composite_over(palette.fold_summary_bg, bg);
+            let summary_over_fg = composite_over(palette.fold_summary_bg, fg);
+            assert_eq!(max_rgb_delta_255(summary_bg, summary_over_fg), 0.0);
+
+            let card_surf = composite_over(palette.card_fill, bg);
+            assert!(
+                contrast_ratio(summary_bg, bg) > contrast_ratio(card_surf, bg),
+                "{}: fold_summary_bg must sit one step above expanded card_fill",
+                entry.canonical
+            );
+            let summary_fg = composite_over(palette.fold_summary_fg, summary_bg);
+            assert!(
+                contrast_ratio(summary_fg, summary_bg) >= 3.5,
+                "{}: fold summary text fell below 3.5:1",
+                entry.canonical
+            );
+
+            let dimmed_fg = composite_over(palette.fold_body_scrim, fg);
+            let orig_contrast = contrast_ratio(fg, bg);
+            let dimmed_contrast = contrast_ratio(dimmed_fg, bg);
+            let reduction = 1.0 - (dimmed_contrast - 1.0) / (orig_contrast - 1.0);
+            assert!(
+                reduction > 0.70,
+                "{}: fold scrim contrast reduction {:.1}% <= 70%",
+                entry.canonical,
+                reduction * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn cards_visual_palette_caret_contrast_and_badge_chip_bounds() {
+        for &name in REPRESENTATIVE_THEMES {
+            let theme = crate::color::theme_by_name(name)
+                .unwrap_or_else(|| panic!("missing built-in theme {name}"));
+            let bg = rgb_to_rgba(theme.bg());
+            let fg = rgb_to_rgba(theme.fg());
+            let palette = cards_visual_palette(bg, fg);
+            let card_surf = composite_over(palette.card_fill, bg);
+            let chip_surf = composite_over(palette.badge_chip_bg, card_surf);
+
+            assert!(palette.caret_folded_fg[3] >= palette.caret_fg[3]);
+            for (label, surf) in [("bg", bg), ("badge_chip_bg", chip_surf)] {
+                let expanded = composite_over(palette.caret_fg, surf);
+                let folded = composite_over(palette.caret_folded_fg, surf);
+                assert!(
+                    contrast_ratio(expanded, surf) >= 4.5,
+                    "{name}: expanded caret over {label} contrast {:.2} < 4.5",
+                    contrast_ratio(expanded, surf)
+                );
+                assert!(
+                    contrast_ratio(folded, surf) >= 4.5,
+                    "{name}: folded caret over {label} contrast {:.2} < 4.5",
+                    contrast_ratio(folded, surf)
+                );
+            }
+        }
+
+        // Chip geometry across badged ("▾ ✓ 820ms") and badgeless ("▸") prompt rows,
+        // fractional HiDPI paddings, and wide/tight/ultra-narrow surfaces.
+        let paddings = [0.0_f32, 1.5, 4.0, 9.9, 10.4, 12.0, 16.0, 24.0];
+        let cell_dims = [(8.0_f32, 16.0_f32), (10.0, 20.0), (11.5, 23.0)];
+        let labels = ["\u{25BE} \u{2713} 820ms", "\u{25B8}"];
+
+        for &pad_left in &paddings {
+            for &(cell_w, cell_h) in &cell_dims {
+                let y = 40.0 + cell_h;
+                for label in labels {
+                    let text_w = label.chars().count() as f32 * cell_w;
+                    let surfaces = [
+                        (80.0 * cell_w, pad_left + 80.0 * cell_w + pad_left),
+                        (20.0 * cell_w, pad_left + 20.0 * cell_w),
+                        (4.0 * cell_w, pad_left + 30.0),
+                    ];
+                    for (grid_w, surface_w) in surfaces {
+                        let bx = command_block_badge_x(pad_left, grid_w, surface_w, text_w, cell_w);
+                        let (cx, cy, cw_chip, ch_chip) = command_block_badge_chip_rect(
+                            bx, y, text_w, cell_w, cell_h, pad_left, surface_w,
+                        );
+                        assert!(
+                            cx >= pad_left,
+                            "chip x ({cx}) crossed left of pad_left ({pad_left}) for {label:?}"
+                        );
+                        assert!(
+                            cx + cw_chip <= surface_w + 1e-4,
+                            "chip right ({}) exceeded surface_w ({surface_w}) for {label:?}",
+                            cx + cw_chip
+                        );
+                        assert!(cy >= y && cy + ch_chip <= y + cell_h && ch_chip > 0.0);
+                        if surface_w >= pad_left + text_w {
+                            assert!(
+                                cx <= bx + 1e-4 && cx + cw_chip >= bx + text_w - 1e-4,
+                                "chip [{cx}, {}] failed to enclose text [{bx}, {}] for {label:?}",
+                                cx + cw_chip,
+                                bx + text_w
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Degenerate zero-size / inverted / NaN inputs degrade safely to zero-size rects.
+        assert_eq!(
+            command_block_badge_chip_rect(10.0, 40.0, 0.0, 10.0, 20.0, 10.0, 400.0).2,
+            0.0
+        );
+        assert_eq!(
+            command_block_badge_chip_rect(10.0, 40.0, 40.0, 10.0, 20.0, 20.0, 10.0).2,
+            0.0
+        );
+        assert_eq!(
+            command_block_badge_chip_rect(f32::NAN, 40.0, 40.0, 10.0, 20.0, 10.0, 400.0),
+            (0.0, 0.0, 0.0, 0.0)
+        );
     }
 }
