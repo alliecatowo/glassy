@@ -42,20 +42,12 @@ tic -x -o "$TI_DIR" terminfo/glassy.terminfo
 infocmp -A "$TI_DIR" glassy-256color >/dev/null
 echo "    ok: glassy-256color compiled into $TI_DIR"
 
-echo "==> [3/6] Shell scripts & install.sh fail-closed checksum checks"
+echo "==> [3/6] Shell scripts & actual install.sh end-to-end tests (isolated temp HOME)"
 bash -n scripts/install.sh
 zsh -n shell-integration/glassy.zsh
 bash -n shell-integration/glassy.bash
-
-# Exercise the exact SHA256SUMS lookup logic from scripts/install.sh locally (offline).
-printf 'deadbeef  glassy-arm64-macos\ncafebabe *glassy-x86_64-macos\n' > "$SANDBOX/SHA256SUMS"
-match_arm="$(awk -v asset="glassy-arm64-macos" '{ file = $2; sub(/^\*/, "", file); if (file == asset) { print $1; exit } }' "$SANDBOX/SHA256SUMS")"
-match_x64="$(awk -v asset="glassy-x86_64-macos" '{ file = $2; sub(/^\*/, "", file); if (file == asset) { print $1; exit } }' "$SANDBOX/SHA256SUMS")"
-match_missing="$(awk -v asset="glassy-missing-macos" '{ file = $2; sub(/^\*/, "", file); if (file == asset) { print $1; exit } }' "$SANDBOX/SHA256SUMS")"
-[ "$match_arm" = "deadbeef" ]
-[ "$match_x64" = "cafebabe" ]
-[ -z "$match_missing" ]
-echo "    ok: install.sh syntax + exact/binary-mode/missing SHA256SUMS matching verified"
+cargo test -j1 --test installer_e2e
+echo "    ok: actual scripts/install.sh verified (clean install, checksum refusal, custom paths, repeat upgrade)"
 
 echo "==> [4/6] Homebrew formula & cask template rendering + ruby syntax check"
 for tmpl in formula cask; do
