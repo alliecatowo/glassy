@@ -1165,19 +1165,37 @@ fn resize_live_pty_sigwinch_stty_reflow_and_rapid_burst() {
     assert!(ws.num_lines.checked_mul(ws.cell_height).is_some());
 
     let env = IsolatedEnv::new("resize");
-    // Non-interactive script trapping SIGWINCH and waking immediately via POSIX `wait`
-    // (interruptible by trapped signals), reporting `stty size` on every resize.
+    // Non-interactive POSIX script trapping SIGWINCH and serving sequenced
+    // `SIZE <seq>` acknowledgements. On Ubuntu `/bin/sh` (`dash`), a trapped
+    // SIGWINCH interrupts `read -r cmd` with EINTR and `read` returns exit
+    // status 1 (identical to EOF), which would prematurely terminate a plain
+    // `while read -r cmd` loop. Tracking `winch_seen=1` in the trap cleanly
+    // distinguishes a signal-interrupted read from real EOF while proving the
+    // shell stays alive and acknowledges commands sent after every resize.
     let script = r#"
 stty -echo
-trap 'printf "WINCH:%s\n" "$(stty size)"' WINCH
+winch_seen=0
+trap 'winch_seen=1; printf "WINCH:%s\n" "$(stty size)"' WINCH
 printf 'TRAP_OK\n'
-while read -r cmd; do
+while :; do
+    winch_seen=0
+    read -r cmd
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if [ "$winch_seen" -ne 0 ] || [ "$rc" -gt 128 ]; then
+            continue
+        fi
+        break
+    fi
     case "$cmd" in
-        SIZE) printf 'SIZE:%s\n' "$(stty size)" ;;
+        SIZE\ *)
+            seq="${cmd#SIZE }"
+            printf 'ACK:%s:%s\n' "$seq" "$(stty size)"
+            ;;
         BURST)
             i=0
-            while [ $i -lt 40 ]; do
-                printf 'BURST-%02d-0123456789abcdef\n' $i
+            while [ "$i" -lt 40 ]; do
+                printf 'BURST-%02d-0123456789abcdef\n' "$i"
                 i=$((i+1))
             done
             printf 'BURST_END\n'
@@ -1200,7 +1218,10 @@ done
 
     assert!(sess.wait_for_text("TRAP_OK", Duration::from_secs(5)));
 
-    for (cols, rows) in [(40, 12), (120, 40), (20, 8), (80, 24)] {
+    for (idx, (cols, rows)) in [(40, 12), (120, 40), (20, 8), (80, 24)]
+        .into_iter()
+        .enumerate()
+    {
         sess.pty.resize(cols, rows, 10, 20);
         // Synchronous resize ordering: Term grid MUST already have the new dimensions
         // immediately upon return from `Pty::resize`, before SIGWINCH output arrives.
@@ -1209,13 +1230,14 @@ done
             assert_eq!(term.grid().columns(), cols);
             assert_eq!(term.grid().screen_lines(), rows);
         }
-        // Prompt the child to report `stty size` (also verifies TIOCSWINSZ updated
-        // the kernel PTY dimensions; SIGWINCH handler may fire first or on wake).
-        sess.send_line("SIZE");
-        let expected = format!("SIZE:{rows} {cols}");
+        // Send a uniquely sequenced request after resize so stale output cannot
+        // match and we prove PTY input + kernel TIOCSWINSZ + redraw all succeed.
+        let seq = idx + 1;
+        sess.send_line(&format!("SIZE {seq}"));
+        let expected = format!("ACK:{seq}:{rows} {cols}");
         assert!(
             sess.wait_for_text(&expected, Duration::from_secs(5)),
-            "expected stty size '{expected}', screen:\n{}",
+            "expected acknowledged stty size '{expected}', screen:\n{}",
             sess.screen_text()
         );
     }
@@ -1231,6 +1253,14 @@ done
     assert!(
         sess.wait_for_text("BURST_END", Duration::from_secs(5)),
         "rapid resize burst stalled output:\n{}",
+        sess.screen_text()
+    );
+    // Confirm the child still acknowledges a sequenced command at the settled
+    // post-burst dimensions (proving no input or redraw loss across the burst).
+    sess.send_line("SIZE 5");
+    assert!(
+        sess.wait_for_text("ACK:5:24 80", Duration::from_secs(5)),
+        "post-burst acknowledged resize check failed:\n{}",
         sess.screen_text()
     );
     sess.send_line("QUIT");
