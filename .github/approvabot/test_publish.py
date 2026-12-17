@@ -45,6 +45,22 @@ class TestPublisher(unittest.TestCase):
             "/actions/runs/10/jobs?per_page=100": {"jobs": self.jobs},
         }[path]
 
+    def test_review_creation_http_200(self):
+        wire = {"__name__": "test"}
+        exec(compile(SCRIPT, "<publisher>", "exec"), wire)
+        with patch.dict("os.environ", {"PUBLISH_TOKEN": "placeholder"}, clear=True):
+            with patch("http.client.HTTPSConnection") as connect:
+                response = connect.return_value.getresponse.return_value
+                response.status = 200
+                response.getheader.return_value = None
+                response.read.return_value = b'{"state":"COMMENTED"}'
+                self.assertEqual(wire["api"]("/pulls/9/reviews", {"event": "COMMENT"}),
+                                 {"state": "COMMENTED"})
+                self.assertEqual(connect.return_value.request.call_args.args[0], "POST")
+                response.status = 403
+                with self.assertRaises(ValueError):
+                    wire["api"]("/pulls/9/reviews", {"event": "COMMENT"})
+
     def test_exact_clean_and_idempotent(self):
         self.script["publish"](self.env)
         self.script["publish"](self.env)

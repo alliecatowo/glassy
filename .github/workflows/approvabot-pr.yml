@@ -118,7 +118,7 @@ jobs:
                   conn.request("GET" if data is None else "POST", "/repos/alliecatowo/glassy" + path,
                                body=None if data is None else json.dumps(data).encode(), headers=headers)
                   response = conn.getresponse()
-                  require(response.status == (200 if data is None else 201))
+                  require(response.status == 200)
                   require('rel="next"' not in (response.getheader("Link") or ""))
                   raw = response.read(2097153)
                   require(len(raw) <= 2097152)
