@@ -121,6 +121,7 @@ jobs:
   build-linux-x86_64:
     name: Build — Linux x86_64
     needs: [resolve-version]
+    if: github.ref != 'refs/heads/main' || github.event_name != 'push' || needs.resolve-version.outputs.is_new == 'true'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ needs.resolve-version.outputs.version }}
@@ -201,6 +202,7 @@ jobs:
   build-linux-aarch64:
     name: Build — Linux aarch64
     needs: [resolve-version]
+    if: github.ref != 'refs/heads/main' || github.event_name != 'push' || needs.resolve-version.outputs.is_new == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -259,6 +261,7 @@ jobs:
   build-macos:
     name: Build — macOS (.app + .dmg, ${{ matrix.arch }})
     needs: [resolve-version]
+    if: github.ref != 'refs/heads/main' || github.event_name != 'push' || needs.resolve-version.outputs.is_new == 'true'
     runs-on: macos-latest
     # macOS CI is green, so this is a required job (no continue-on-error): the
     # .app/.dmg pairs ship as first-class release assets. If a future macOS
