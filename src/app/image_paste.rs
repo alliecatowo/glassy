@@ -30,14 +30,14 @@ impl PastedImages {
     pub(super) fn input(
         &mut self,
         text: Result<String, arboard::Error>,
-        image: impl FnOnce() -> Option<Vec<u8>>,
+        image: impl FnOnce() -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<Option<String>> {
         match text {
             Ok(text) => return Ok(Some(text)),
             Err(arboard::Error::ContentNotAvailable) => {}
             Err(error) => return Err(io::Error::other(error)),
         }
-        let Some(bytes) = image() else {
+        let Some(bytes) = image()? else {
             return Ok(None);
         };
         validate_png(&bytes)?;
@@ -98,15 +98,25 @@ fn validate_png(bytes: &[u8]) -> io::Result<()> {
 
 /// Called only after a terminal Paste action reports no text flavor. Use the
 /// PNG flavor when available, or convert the native TIFF flavor to PNG.
-pub(super) fn read_clipboard_png() -> Option<Vec<u8>> {
+pub(super) fn read_clipboard_png() -> io::Result<Option<Vec<u8>>> {
     autoreleasepool(|_| {
         // Pasteboard access is synchronous on Glassy's main event-loop thread.
         let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
         if let Some(png) = unsafe { pasteboard.dataForType(NSPasteboardTypePNG) } {
-            return (png.len() <= MAX_IMAGE_BYTES).then(|| png.bytes().to_vec());
+            if png.len() > MAX_IMAGE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "clipboard PNG exceeds 16 MiB",
+                ));
+            }
+            return Ok(Some(png.bytes().to_vec()));
         }
-        let tiff = unsafe { pasteboard.dataForType(NSPasteboardTypeTIFF) }?;
+        let Some(tiff) = (unsafe { pasteboard.dataForType(NSPasteboardTypeTIFF) }) else {
+            return Ok(None);
+        };
         tiff_to_png(&tiff)
+            .map(Some)
+            .ok_or_else(|| invalid_tiff("unsupported or oversized clipboard TIFF"))
     })
 }
 
@@ -440,14 +450,21 @@ mod tests {
         assert_eq!(good.as_deref(), Some("ordinary text"));
         assert!(
             store
-                .input(Err(arboard::Error::ContentNotAvailable), || None)
+                .input(Err(arboard::Error::ContentNotAvailable), || Ok(None))
                 .unwrap()
                 .is_none()
         );
         assert!(
             store
-                .input(Err(arboard::Error::ContentNotAvailable), || Some(
+                .input(Err(arboard::Error::ContentNotAvailable), || Ok(Some(
                     b"not a png".to_vec()
+                )))
+                .is_err()
+        );
+        assert!(
+            store
+                .input(Err(arboard::Error::ContentNotAvailable), || Err(
+                    invalid_tiff("unsupported TIFF")
                 ))
                 .is_err()
         );
@@ -460,7 +477,7 @@ mod tests {
         let mut store = PastedImages::default();
         let input = store
             .input(Err(arboard::Error::ContentNotAvailable), || {
-                Some(fixture.clone())
+                Ok(Some(fixture.clone()))
             })
             .unwrap()
             .unwrap();

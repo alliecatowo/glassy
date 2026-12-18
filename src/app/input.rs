@@ -376,6 +376,14 @@ impl App {
                 Ok(input) => input,
                 Err(error) => {
                     log::debug!("clipboard paste failed: {error}");
+                    // All Paste callers schedule a redraw. Keep clipboard data
+                    // and private temporary paths out of the visible message.
+                    self.push_toast(if error.kind() == std::io::ErrorKind::InvalidData {
+                        "Try a smaller PNG"
+                    } else {
+                        "Paste failed. Retry."
+                    });
+                    self.force_full_redraw = true;
                     None
                 }
             }
