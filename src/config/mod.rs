@@ -255,16 +255,46 @@ impl Settings {
 /// `glassy-error.log` next to the config file and shows a best-effort native
 /// dialog, since otherwise the app would silently fail to appear.
 pub fn report_startup_error(err: &anyhow::Error) {
-    use std::io::IsTerminal;
+    use std::io::{self, IsTerminal};
     let msg = format!("glassy: {err:#}");
     eprintln!("{msg}");
-    if std::io::stderr().is_terminal() {
+    let any_tty =
+        io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal();
+    let has_cli_args = has_non_launcher_args(std::env::args_os());
+    let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+    #[cfg(target_os = "macos")]
+    let has_display = true;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    #[cfg(not(unix))]
+    let has_display = false;
+    if !should_report_desktop_error(any_tty, has_cli_args, ci, has_display) {
         return;
     }
     if let Some(dir) = parse::path().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) {
         let _ = write_error_log(&dir, &msg);
     }
     show_error_dialog(&msg);
+}
+
+fn has_non_launcher_args<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter()
+        .skip(1)
+        .any(|a| !a.as_ref().to_str().is_some_and(|s| s.starts_with("-psn_")))
+}
+
+fn should_report_desktop_error(
+    any_tty: bool,
+    has_cli_args: bool,
+    ci: bool,
+    has_display: bool,
+) -> bool {
+    !any_tty && !has_cli_args && !ci && has_display
 }
 
 /// Write `msg` to `<dir>/glassy-error.log`, creating `dir` if needed.
@@ -291,25 +321,28 @@ fn show_error_dialog(msg: &str) {
             "end run",
         ])
         .arg(msg)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let ok = Command::new("zenity")
             .args(["--error", "--no-markup", "--title=glassy", "--text"])
             .arg(msg)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .spawn()
             .is_ok();
         if !ok {
             let _ = Command::new("kdialog")
                 .args(["--title", "glassy", "--error"])
                 .arg(msg)
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .spawn();
         }
     }
     #[cfg(not(unix))]
@@ -383,6 +416,28 @@ mod load_file_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn desktop_error_feedback_skips_redirected_cli_and_ci() {
+        assert!(super::should_report_desktop_error(
+            false, false, false, true
+        ));
+        assert!(!super::should_report_desktop_error(
+            true, false, false, true
+        ));
+        assert!(!super::should_report_desktop_error(
+            false, true, false, true
+        ));
+        assert!(!super::should_report_desktop_error(
+            false, false, true, true
+        ));
+        assert!(!super::should_report_desktop_error(
+            false, false, false, false
+        ));
+        assert!(!super::has_non_launcher_args(["glassy"]));
+        assert!(!super::has_non_launcher_args(["glassy", "-psn_0_12345"]));
+        assert!(super::has_non_launcher_args(["glassy", "--version"]));
     }
 
     #[test]
