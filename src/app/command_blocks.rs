@@ -655,17 +655,22 @@ impl App {
             if h <= 0.0 {
                 continue;
             }
-            // Dim scrim over the hidden output. Theme-aware: fade toward the
-            // terminal background rather than hard black, so on light themes the
-            // scrim lightens (recedes) instead of blacking the row out under the
-            // dark fg_dim() summary text.
+            // The first row replaces real glyphs. A translucent scrim there
+            // would blend the command output into the summary (#97).
             let bg = color::default_bg();
-            renderer.push_overlay_px(pad_l, y0, grid_w, h, [bg[0], bg[1], bg[2], 0.55]);
-            // Summary text on the first hidden row.
-            let summary = format!("\u{25B8} {} lines hidden", fr.hidden_lines); // ▸
-            let tx = (pad_l + cw).round();
-            let ty = y0.round();
-            renderer.push_overlay_glyph_px_str(tx, ty, &summary, gui::fg_dim());
+            renderer.push_overlay_px(pad_l, y0, grid_w, chh, [bg[0], bg[1], bg[2], 1.0]);
+            if h > chh {
+                renderer.push_overlay_px(
+                    pad_l,
+                    y0 + chh,
+                    grid_w,
+                    h - chh,
+                    [bg[0], bg[1], bg[2], 0.55],
+                );
+            }
+            let (inset, summary) = fold_summary(fr.hidden_lines, cols);
+            let tx = (pad_l + inset as f32 * cw).round();
+            renderer.push_overlay_glyph_px_str(tx, y0.round(), &summary, gui::fg_dim());
         }
 
         // 2) Exit-status badges and/or fold carets on each finished prompt row.
@@ -697,6 +702,22 @@ impl App {
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
+
+/// Keep the summary within the grid, dropping the inset before shortening it.
+fn fold_summary(lines: usize, cols: usize) -> (usize, String) {
+    let unit = if lines == 1 { "line" } else { "lines" };
+    let full = format!("▸ {lines} {unit} hidden");
+    let len = full.chars().count();
+    if len <= cols {
+        return (usize::from(cols > len), full);
+    }
+    let short = format!("▸ {lines}");
+    if short.chars().count() <= cols {
+        (0, short)
+    } else {
+        (0, "▸".chars().take(cols).collect())
+    }
+}
 
 /// Where the command-block fold caret (`▾` / `▸`) is drawn so it never
 /// overlaps column-0 prompt glyphs or a card-mode left accent rail.
@@ -972,6 +993,20 @@ mod tests {
     use crate::pty::CommandBlock;
     use std::collections::VecDeque;
     use std::time::Duration;
+
+    #[test]
+    fn fold_summary_fits_even_in_a_single_column() {
+        assert_eq!(fold_summary(1, 80), (1, "▸ 1 line hidden".into()));
+        assert_eq!(fold_summary(3, 16), (0, "▸ 3 lines hidden".into()));
+        assert_eq!(fold_summary(42, 4), (0, "▸ 42".into()));
+        assert_eq!(fold_summary(42, 1), (0, "▸".into()));
+        for cols in 0..50 {
+            for lines in [1, 42, usize::MAX] {
+                let (inset, label) = fold_summary(lines, cols);
+                assert!(inset + label.chars().count() <= cols);
+            }
+        }
+    }
 
     fn block(
         id: u64,
