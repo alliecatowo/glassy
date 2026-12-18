@@ -368,9 +368,36 @@ impl App {
         }
     }
 
-    /// Paste the OS clipboard contents into the child, honoring bracketed paste.
+    /// Paste the OS clipboard into the child, honoring bracketed paste. On
+    /// macOS, an image-only clipboard is delivered as a quoted PNG path.
     pub(crate) fn paste_clipboard(&mut self) {
-        if let Some(text) = self.clipboard_text() {
+        if self.pty.is_none() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let text = self.clipboard().map(|cb| cb.get_text()).and_then(|text| {
+            match self
+                .pasted_images
+                .input(text, image_paste::read_clipboard_png)
+            {
+                Ok(input) => input,
+                Err(error) => {
+                    log::debug!("clipboard paste failed: {error}");
+                    // All Paste callers schedule a redraw. Keep clipboard data
+                    // and private temporary paths out of the visible message.
+                    self.push_toast(if error.kind() == std::io::ErrorKind::InvalidData {
+                        "Try a smaller PNG"
+                    } else {
+                        "Paste failed. Retry."
+                    });
+                    self.force_full_redraw = true;
+                    None
+                }
+            }
+        });
+        #[cfg(not(target_os = "macos"))]
+        let text = self.clipboard_text();
+        if let Some(text) = text {
             self.paste_text(&text);
         }
     }

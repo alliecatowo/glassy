@@ -1210,6 +1210,14 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(renderer) = &self.renderer {
             renderer.save_pipeline_cache();
         }
+        // ⌘Q goes through AppKit `terminate:`, which runs `exiting()` and then
+        // ends the process without dropping `App`, so remove pasted images here.
+        #[cfg(target_os = "macos")]
+        {
+            if let Err(e) = self.pasted_images.clear() {
+                log::warn!("failed to remove pasted clipboard images: {e}");
+            }
+        }
     }
 }
 

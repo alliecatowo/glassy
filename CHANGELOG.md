@@ -17,6 +17,10 @@ shipped.
 
 ## [Unreleased]
 
+### Added
+
+- On macOS, terminal Paste sends an image-only clipboard as a quoted PNG file path. Paste still prefers text when both are available.
+
 ### Changed
 
 - Project home page at alliecatowo.github.io/glassy with screenshots and install commands (the package repos stay at `/deb/` and `/rpm/`).
@@ -25,6 +29,7 @@ shipped.
 
 ### Fixed
 
+- macOS clipboard TIFF dimensions are checked before AppKit decodes pixel data, with bounded TIFF directory traversal and decoded-size limits.
 - Linux middle-click paste now follows broadcast mode for both PRIMARY and clipboard fallback. Each receiving pane uses its own bracketed-paste setting and returns to the bottom of its scrollback (#81).
 
 - **macOS UTF-8 locale and `glassy-256color` terminfo detection.** Finder/launchd `.app` launches now fall back to a UTF-8 locale when `LANG`/`LC_CTYPE`/`LC_ALL` are unset, `terminfo_available` checks macOS/BSD hex subdirectories (e.g. `67/glassy-256color`), `TERMINFO_DIRS`, and Homebrew prefixes, and `Pty::spawn` no longer mutates process-global `environ` or races macOS `openpty()`/`ptsname()` across threads.
