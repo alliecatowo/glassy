@@ -1234,3 +1234,588 @@ fn cursor_overlay_fallback_on_skipped_row_keeps_prior_cell_content() {
         "row must be marked dirty so the overlay reaches the GPU"
     );
 }
+
+// ---- Procedural box-drawing pixel-mask geometry tests (pure CPU) -----------
+
+const BOX_TEST_CELLS: [(usize, usize); 2] = [(8, 16), (17, 36)];
+
+struct BoxGrid {
+    thin: usize,
+    cx: usize,
+    cy: usize,
+    hy_near: usize,
+    hy_far: usize,
+    vx_near: usize,
+    vx_far: usize,
+}
+
+impl BoxGrid {
+    fn new(w: usize, h: usize) -> Self {
+        let cw = w as f32;
+        let chh = h as f32;
+        let thin = (chh / 14.0).round().max(1.0);
+        let cx = (cw / 2.0).round();
+        let cy = (chh / 2.0).round();
+        let rail = thin + 1.0;
+        let hy_near = (cy - rail - thin / 2.0).round();
+        let hy_far = (cy + rail - thin / 2.0).round();
+        let vx_near = (cx - rail - thin / 2.0).round();
+        let vx_far = (cx + rail - thin / 2.0).round();
+        Self {
+            thin: thin as usize,
+            cx: cx as usize,
+            cy: cy as usize,
+            hy_near: hy_near as usize,
+            hy_far: hy_far as usize,
+            vx_near: vx_near as usize,
+            vx_far: vx_far as usize,
+        }
+    }
+}
+
+/// Rasterize solid pixel rectangles onto a `w × h` boolean mask, marking
+/// pixels covered by `[x, x + rw) × [y, y + rh)`.
+fn rasterize_rects(rects: &[BgInstance], w: usize, h: usize) -> Vec<bool> {
+    let mut mask = vec![false; w * h];
+    for r in rects {
+        let x0 = (r.pos[0].round() as isize).clamp(0, w as isize) as usize;
+        let y0 = (r.pos[1].round() as isize).clamp(0, h as isize) as usize;
+        let x1 = ((r.pos[0] + r.size[0]).round() as isize).clamp(0, w as isize) as usize;
+        let y1 = ((r.pos[1] + r.size[1]).round() as isize).clamp(0, h as isize) as usize;
+        if x0 < x1 && y0 < y1 {
+            for y in y0..y1 {
+                mask[y * w + x0..y * w + x1].fill(true);
+            }
+        }
+    }
+    mask
+}
+
+fn render_box_mask(ch: char, w: usize, h: usize) -> Vec<bool> {
+    let mut rects = Vec::new();
+    let handled = frame::box_drawing_rects(ch, 0.0, 0.0, w as f32, h as f32, [1.0; 4], &mut rects);
+    assert!(
+        handled,
+        "box-drawing char {ch:?} ({:#06X}) must be handled procedurally",
+        ch as u32
+    );
+    assert!(
+        !rects.is_empty(),
+        "box-drawing char {ch:?} ({:#06X}) must emit geometry",
+        ch as u32
+    );
+    rasterize_rects(&rects, w, h)
+}
+
+#[test]
+fn box_drawing_double_t_down_and_up_have_open_channels() {
+    for (w, h) in BOX_TEST_CELLS {
+        let g = BoxGrid::new(w, h);
+        let hy_near_in = g.hy_near + g.thin;
+        let hy_far_out = g.hy_far + g.thin;
+        let vx_near_in = g.vx_near + g.thin;
+        let vx_far_out = g.vx_far + g.thin;
+
+        // ╦ (U+2566): left + right + down
+        let mask_down = render_box_mask('\u{2566}', w, h);
+        let at_d = |x: usize, y: usize| mask_down[y * w + x];
+
+        // Top area above upper rail is empty.
+        for y in 0..g.hy_near {
+            for x in 0..w {
+                assert!(!at_d(x, y), "╦ {w}×{h}: top pixel ({x},{y}) must be empty");
+            }
+        }
+        // Upper rail is solid across the entire cell width.
+        for y in g.hy_near..hy_near_in {
+            for x in 0..w {
+                assert!(at_d(x, y), "╦ {w}×{h}: upper rail ({x},{y}) must be solid");
+            }
+        }
+        // Horizontal gap (including cy) is completely empty across 0..w.
+        assert!((hy_near_in..g.hy_far).contains(&g.cy));
+        for y in hy_near_in..g.hy_far {
+            for x in 0..w {
+                assert!(
+                    !at_d(x, y),
+                    "╦ {w}×{h}: horizontal channel ({x},{y}) must be empty"
+                );
+            }
+        }
+        // Lower rail is solid on left/right arms and empty across center channel (including cx).
+        assert!((vx_near_in..g.vx_far).contains(&g.cx));
+        for y in g.hy_far..hy_far_out {
+            for x in 0..vx_near_in {
+                assert!(
+                    at_d(x, y),
+                    "╦ {w}×{h}: lower-left rail ({x},{y}) must be solid"
+                );
+            }
+            for x in vx_near_in..g.vx_far {
+                assert!(
+                    !at_d(x, y),
+                    "╦ {w}×{h}: lower rail center gap ({x},{y}) must be empty"
+                );
+            }
+            for x in g.vx_far..w {
+                assert!(
+                    at_d(x, y),
+                    "╦ {w}×{h}: lower-right rail ({x},{y}) must be solid"
+                );
+            }
+        }
+        // Downward stem has solid left/right rails and an empty vertical channel at cx.
+        for y in g.hy_far..h {
+            for x in g.vx_near..vx_near_in {
+                assert!(at_d(x, y), "╦ {w}×{h}: left stem ({x},{y}) must be solid");
+            }
+            for x in vx_near_in..g.vx_far {
+                assert!(
+                    !at_d(x, y),
+                    "╦ {w}×{h}: stem center gap ({x},{y}) must be empty"
+                );
+            }
+            for x in g.vx_far..vx_far_out {
+                assert!(at_d(x, y), "╦ {w}×{h}: right stem ({x},{y}) must be solid");
+            }
+        }
+
+        // ╩ (U+2569): exact vertical mirror of ╦ across the double band (left + right + up).
+        let mask_up = render_box_mask('\u{2569}', w, h);
+        let at_u = |x: usize, y: usize| mask_up[y * w + x];
+
+        // Bottom area below lower rail is empty.
+        for y in hy_far_out..h {
+            for x in 0..w {
+                assert!(
+                    !at_u(x, y),
+                    "╩ {w}×{h}: bottom pixel ({x},{y}) must be empty"
+                );
+            }
+        }
+        // Lower rail is solid across 0..w.
+        for y in g.hy_far..hy_far_out {
+            for x in 0..w {
+                assert!(at_u(x, y), "╩ {w}×{h}: lower rail ({x},{y}) must be solid");
+            }
+        }
+        // Horizontal gap (including cy) is completely empty across 0..w.
+        for y in hy_near_in..g.hy_far {
+            for x in 0..w {
+                assert!(
+                    !at_u(x, y),
+                    "╩ {w}×{h}: horizontal channel ({x},{y}) must be empty"
+                );
+            }
+        }
+        // Upper rail is solid on left/right arms and empty across center channel (including cx).
+        for y in g.hy_near..hy_near_in {
+            for x in 0..vx_near_in {
+                assert!(
+                    at_u(x, y),
+                    "╩ {w}×{h}: upper-left rail ({x},{y}) must be solid"
+                );
+            }
+            for x in vx_near_in..g.vx_far {
+                assert!(
+                    !at_u(x, y),
+                    "╩ {w}×{h}: upper rail center gap ({x},{y}) must be empty"
+                );
+            }
+            for x in g.vx_far..w {
+                assert!(
+                    at_u(x, y),
+                    "╩ {w}×{h}: upper-right rail ({x},{y}) must be solid"
+                );
+            }
+        }
+        // Upward stem has solid left/right rails and an empty vertical channel at cx.
+        for y in 0..hy_near_in {
+            for x in g.vx_near..vx_near_in {
+                assert!(at_u(x, y), "╩ {w}×{h}: left stem ({x},{y}) must be solid");
+            }
+            for x in vx_near_in..g.vx_far {
+                assert!(
+                    !at_u(x, y),
+                    "╩ {w}×{h}: stem center gap ({x},{y}) must be empty"
+                );
+            }
+            for x in g.vx_far..vx_far_out {
+                assert!(at_u(x, y), "╩ {w}×{h}: right stem ({x},{y}) must be solid");
+            }
+        }
+    }
+}
+
+#[test]
+fn box_drawing_double_t_right_left_and_cross_have_open_channels() {
+    for (w, h) in BOX_TEST_CELLS {
+        let g = BoxGrid::new(w, h);
+        let hy_near_in = g.hy_near + g.thin;
+        let hy_far_out = g.hy_far + g.thin;
+        let vx_near_in = g.vx_near + g.thin;
+        let vx_far_out = g.vx_far + g.thin;
+
+        // ╠ (U+2560): solid outer left rail, open vertical/horizontal channels, split right rail.
+        let mask_r = render_box_mask('\u{2560}', w, h);
+        let at_r = |x: usize, y: usize| mask_r[y * w + x];
+        for y in 0..h {
+            for x in 0..g.vx_near {
+                assert!(
+                    !at_r(x, y),
+                    "╠ {w}×{h}: left margin ({x},{y}) must be empty"
+                );
+            }
+            for x in g.vx_near..vx_near_in {
+                assert!(
+                    at_r(x, y),
+                    "╠ {w}×{h}: outer left rail ({x},{y}) must be solid"
+                );
+            }
+            for x in vx_near_in..g.vx_far {
+                assert!(
+                    !at_r(x, y),
+                    "╠ {w}×{h}: vertical channel ({x},{y}) must be empty"
+                );
+            }
+        }
+        for y in hy_near_in..g.hy_far {
+            for x in vx_near_in..w {
+                assert!(
+                    !at_r(x, y),
+                    "╠ {w}×{h}: right horizontal gap ({x},{y}) must be empty"
+                );
+            }
+        }
+        for y in 0..hy_near_in {
+            for x in g.vx_far..vx_far_out {
+                assert!(
+                    at_r(x, y),
+                    "╠ {w}×{h}: upper-right rail ({x},{y}) must be solid"
+                );
+            }
+        }
+        for y in g.hy_far..h {
+            for x in g.vx_far..vx_far_out {
+                assert!(
+                    at_r(x, y),
+                    "╠ {w}×{h}: lower-right rail ({x},{y}) must be solid"
+                );
+            }
+        }
+        for x in g.vx_far..w {
+            for y in g.hy_near..hy_near_in {
+                assert!(
+                    at_r(x, y),
+                    "╠ {w}×{h}: upper right arm ({x},{y}) must be solid"
+                );
+            }
+            for y in g.hy_far..hy_far_out {
+                assert!(
+                    at_r(x, y),
+                    "╠ {w}×{h}: lower right arm ({x},{y}) must be solid"
+                );
+            }
+        }
+
+        // ╣ (U+2563): solid outer right rail, open vertical/horizontal channels, split left rail.
+        let mask_l = render_box_mask('\u{2563}', w, h);
+        let at_l = |x: usize, y: usize| mask_l[y * w + x];
+        for y in 0..h {
+            for x in vx_far_out..w {
+                assert!(
+                    !at_l(x, y),
+                    "╣ {w}×{h}: right margin ({x},{y}) must be empty"
+                );
+            }
+            for x in g.vx_far..vx_far_out {
+                assert!(
+                    at_l(x, y),
+                    "╣ {w}×{h}: outer right rail ({x},{y}) must be solid"
+                );
+            }
+            for x in vx_near_in..g.vx_far {
+                assert!(
+                    !at_l(x, y),
+                    "╣ {w}×{h}: vertical channel ({x},{y}) must be empty"
+                );
+            }
+        }
+        for y in hy_near_in..g.hy_far {
+            for x in 0..g.vx_far {
+                assert!(
+                    !at_l(x, y),
+                    "╣ {w}×{h}: left horizontal gap ({x},{y}) must be empty"
+                );
+            }
+        }
+        for y in 0..hy_near_in {
+            for x in g.vx_near..vx_near_in {
+                assert!(
+                    at_l(x, y),
+                    "╣ {w}×{h}: upper-left rail ({x},{y}) must be solid"
+                );
+            }
+        }
+        for y in g.hy_far..h {
+            for x in g.vx_near..vx_near_in {
+                assert!(
+                    at_l(x, y),
+                    "╣ {w}×{h}: lower-left rail ({x},{y}) must be solid"
+                );
+            }
+        }
+        for x in 0..vx_near_in {
+            for y in g.hy_near..hy_near_in {
+                assert!(
+                    at_l(x, y),
+                    "╣ {w}×{h}: upper left arm ({x},{y}) must be solid"
+                );
+            }
+            for y in g.hy_far..hy_far_out {
+                assert!(
+                    at_l(x, y),
+                    "╣ {w}×{h}: lower left arm ({x},{y}) must be solid"
+                );
+            }
+        }
+
+        // ╬ (U+256C): both inner channels completely empty across cell, all 4 corners closed.
+        let mask_x = render_box_mask('\u{256C}', w, h);
+        let at_x = |x: usize, y: usize| mask_x[y * w + x];
+        for y in 0..h {
+            for x in vx_near_in..g.vx_far {
+                assert!(
+                    !at_x(x, y),
+                    "╬ {w}×{h}: vertical channel ({x},{y}) must be empty"
+                );
+            }
+        }
+        for y in hy_near_in..g.hy_far {
+            for x in 0..w {
+                assert!(
+                    !at_x(x, y),
+                    "╬ {w}×{h}: horizontal channel ({x},{y}) must be empty"
+                );
+            }
+        }
+        // All 4 open L-corners close flush and touch their cell edges.
+        for x in 0..vx_near_in {
+            assert!(at_x(x, g.hy_near), "╬ {w}×{h}: TL horizontal ({x}) solid");
+            assert!(at_x(x, g.hy_far), "╬ {w}×{h}: BL horizontal ({x}) solid");
+        }
+        for x in g.vx_far..w {
+            assert!(at_x(x, g.hy_near), "╬ {w}×{h}: TR horizontal ({x}) solid");
+            assert!(at_x(x, g.hy_far), "╬ {w}×{h}: BR horizontal ({x}) solid");
+        }
+        for y in 0..hy_near_in {
+            assert!(at_x(g.vx_near, y), "╬ {w}×{h}: TL vertical ({y}) solid");
+            assert!(at_x(g.vx_far, y), "╬ {w}×{h}: TR vertical ({y}) solid");
+        }
+        for y in g.hy_far..h {
+            assert!(at_x(g.vx_near, y), "╬ {w}×{h}: BL vertical ({y}) solid");
+            assert!(at_x(g.vx_far, y), "╬ {w}×{h}: BR vertical ({y}) solid");
+        }
+    }
+}
+
+#[test]
+fn box_drawing_mixed_single_to_double_t_junctions_stop_at_near_rail() {
+    for (w, h) in BOX_TEST_CELLS {
+        let g = BoxGrid::new(w, h);
+        let hy_near_in = g.hy_near + g.thin;
+        let hy_far_out = g.hy_far + g.thin;
+        let vx_near_in = g.vx_near + g.thin;
+        let vx_far_out = g.vx_far + g.thin;
+
+        // ╢ (U+2562): vertical double + left single stops at near (left) vertical rail.
+        let m = render_box_mask('\u{2562}', w, h);
+        let at = |x: usize, y: usize| m[y * w + x];
+        for x in 0..vx_near_in {
+            assert!(
+                at(x, g.cy),
+                "╢ {w}×{h}: left single arm ({x},{}) solid",
+                g.cy
+            );
+        }
+        for y in 0..h {
+            for x in vx_near_in..g.vx_far {
+                assert!(
+                    !at(x, y),
+                    "╢ {w}×{h}: vertical double inner channel ({x},{y}) must be empty"
+                );
+            }
+        }
+        assert!(
+            !at(g.cx, g.cy),
+            "╢ {w}×{h}: center ({},{}) must be empty",
+            g.cx,
+            g.cy
+        );
+        for x in vx_far_out..w {
+            assert!(
+                !at(x, g.cy),
+                "╢ {w}×{h}: right side ({x},{}) must be empty",
+                g.cy
+            );
+        }
+
+        // ╟ (U+255F): vertical double + right single stops at near (right) vertical rail.
+        let m = render_box_mask('\u{255F}', w, h);
+        let at = |x: usize, y: usize| m[y * w + x];
+        for x in g.vx_far..w {
+            assert!(
+                at(x, g.cy),
+                "╟ {w}×{h}: right single arm ({x},{}) solid",
+                g.cy
+            );
+        }
+        for y in 0..h {
+            for x in vx_near_in..g.vx_far {
+                assert!(
+                    !at(x, y),
+                    "╟ {w}×{h}: vertical double inner channel ({x},{y}) must be empty"
+                );
+            }
+        }
+        assert!(
+            !at(g.cx, g.cy),
+            "╟ {w}×{h}: center ({},{}) must be empty",
+            g.cx,
+            g.cy
+        );
+        for x in 0..g.vx_near {
+            assert!(
+                !at(x, g.cy),
+                "╟ {w}×{h}: left side ({x},{}) must be empty",
+                g.cy
+            );
+        }
+
+        // ╧ (U+2567): horizontal double + up single stops at near (upper) horizontal rail.
+        let m = render_box_mask('\u{2567}', w, h);
+        let at = |x: usize, y: usize| m[y * w + x];
+        for y in 0..hy_near_in {
+            assert!(at(g.cx, y), "╧ {w}×{h}: up single arm ({},{y}) solid", g.cx);
+        }
+        for y in hy_near_in..g.hy_far {
+            for x in 0..w {
+                assert!(
+                    !at(x, y),
+                    "╧ {w}×{h}: horizontal double inner channel ({x},{y}) must be empty"
+                );
+            }
+        }
+        assert!(
+            !at(g.cx, g.cy),
+            "╧ {w}×{h}: center ({},{}) must be empty",
+            g.cx,
+            g.cy
+        );
+        for y in hy_far_out..h {
+            assert!(
+                !at(g.cx, y),
+                "╧ {w}×{h}: bottom side ({},{y}) must be empty",
+                g.cx
+            );
+        }
+
+        // ╤ (U+2564): horizontal double + down single stops at near (lower) horizontal rail.
+        let m = render_box_mask('\u{2564}', w, h);
+        let at = |x: usize, y: usize| m[y * w + x];
+        for y in g.hy_far..h {
+            assert!(
+                at(g.cx, y),
+                "╤ {w}×{h}: down single arm ({},{y}) solid",
+                g.cx
+            );
+        }
+        for y in hy_near_in..g.hy_far {
+            for x in 0..w {
+                assert!(
+                    !at(x, y),
+                    "╤ {w}×{h}: horizontal double inner channel ({x},{y}) must be empty"
+                );
+            }
+        }
+        assert!(
+            !at(g.cx, g.cy),
+            "╤ {w}×{h}: center ({},{}) must be empty",
+            g.cx,
+            g.cy
+        );
+        for y in 0..g.hy_near {
+            assert!(
+                !at(g.cx, y),
+                "╤ {w}×{h}: top side ({},{y}) must be empty",
+                g.cx
+            );
+        }
+    }
+}
+
+#[test]
+fn box_drawing_double_corners_crossings_and_mixed_corners_non_regression() {
+    for (w, h) in BOX_TEST_CELLS {
+        let g = BoxGrid::new(w, h);
+
+        // Pure double corners keep their open inner notch at (cx, cy).
+        for ch in ['\u{2554}', '\u{2557}', '\u{255A}', '\u{255D}'] {
+            // ╔ ╗ ╚ ╝
+            let m = render_box_mask(ch, w, h);
+            assert!(
+                !m[g.cy * w + g.cx],
+                "{ch:?} {w}×{h}: inner notch ({},{}) must stay empty",
+                g.cx,
+                g.cy
+            );
+        }
+
+        // ╫ (U+256B): vertical double + horizontal single bridges cleanly through (cx, cy).
+        let m_v = render_box_mask('\u{256B}', w, h);
+        for x in 0..w {
+            assert!(
+                m_v[g.cy * w + x],
+                "╫ {w}×{h}: horizontal single must bridge across ({x},{})",
+                g.cy
+            );
+        }
+        for y in 0..h {
+            assert!(m_v[y * w + g.vx_near], "╫ {w}×{h}: left rail ({y}) solid");
+            assert!(m_v[y * w + g.vx_far], "╫ {w}×{h}: right rail ({y}) solid");
+        }
+
+        // ╪ (U+256A): horizontal double + vertical single bridges cleanly through (cx, cy).
+        let m_h = render_box_mask('\u{256A}', w, h);
+        for y in 0..h {
+            assert!(
+                m_h[y * w + g.cx],
+                "╪ {w}×{h}: vertical single must bridge across ({},{y})",
+                g.cx
+            );
+        }
+        for x in 0..w {
+            assert!(m_h[g.hy_near * w + x], "╪ {w}×{h}: upper rail ({x}) solid");
+            assert!(m_h[g.hy_far * w + x], "╪ {w}×{h}: lower rail ({x}) solid");
+        }
+
+        // Mixed corners (╒ ╕ ╘ ╛ ╓ ╖ ╙ ╜) all emit non-empty geometry and reach both edges.
+        let mixed_corners = [
+            ('\u{2552}', (w - 1, g.hy_near), (g.cx, h - 1)), // ╒
+            ('\u{2555}', (0, g.hy_near), (g.cx, h - 1)),     // ╕
+            ('\u{2558}', (w - 1, g.hy_far), (g.cx, 0)),      // ╘
+            ('\u{255B}', (0, g.hy_far), (g.cx, 0)),          // ╛
+            ('\u{2553}', (w - 1, g.cy), (g.vx_near, h - 1)), // ╓
+            ('\u{2556}', (0, g.cy), (g.vx_far, h - 1)),      // ╖
+            ('\u{2559}', (w - 1, g.cy), (g.vx_near, 0)),     // ╙
+            ('\u{255C}', (0, g.cy), (g.vx_far, 0)),          // ╜
+        ];
+        for (ch, p1, p2) in mixed_corners {
+            let m = render_box_mask(ch, w, h);
+            assert!(
+                m[p1.1 * w + p1.0] && m[p2.1 * w + p2.0],
+                "{ch:?} {w}×{h}: expected corner edges {p1:?} and {p2:?} to be painted"
+            );
+        }
+    }
+}

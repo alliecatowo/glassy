@@ -1,0 +1,259 @@
+name: ApprovaBot PR review
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions: {}
+concurrency:
+  group: approvabot-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    if: >-
+      github.event_name == 'workflow_run' && github.run_attempt == 1 &&
+      github.repository == 'alliecatowo/glassy' && github.repository_id == vars.WIF_REPOSITORY_ID &&
+      github.ref_protected && github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'alliecatowo/glassy/.github/workflows/approvabot-pr.yml@refs/heads/main' &&
+      github.workflow_sha == github.sha &&
+      github.event.workflow_run.workflow_id == 299163900 &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.pull_requests[0].base.ref == 'main' &&
+      github.event.workflow_run.pull_requests[0].base.sha == github.sha &&
+      github.event.workflow_run.pull_requests[0].head.sha == github.event.workflow_run.head_sha &&
+      !github.event.workflow_run.pull_requests[1]
+    outputs:
+      clean: ${{ steps.review.outputs.clean }}
+      report: ${{ steps.review.outputs.report }}
+      head: ${{ steps.review.outputs.head }}
+      base: ${{ steps.review.outputs.base }}
+      pr: ${{ steps.review.outputs.pr }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Load adapter from the protected workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/approvabot
+      - name: Load the published ApprovaBot engine at an immutable revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: alliecatowo/claude-review-gate-action
+          ref: f7fdcea0483468430ed74a0dd9ba36d29d96d897  # rc.2 plus verified file permalinks
+          path: engine
+          sparse-checkout: |
+            src/claude_review_gate
+            .github/approvabot
+          persist-credentials: false
+      - name: Review the exact successful CI pair
+        id: review
+        env:
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          BASE_SHA: ${{ github.event.workflow_run.pull_requests[0].base.sha }}
+          READ_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ github.event.workflow_run.id }}
+          TRUSTED_ID: ${{ vars.WIF_REPOSITORY_ID }}
+          RULE: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ORG: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ACCOUNT: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          WORKSPACE: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+        run: python3 -I -B -S .github/approvabot/review.py
+  publish:
+    needs: report
+    if: >-
+      needs.report.result == 'success' && needs.report.outputs.report != '' &&
+      github.event_name == 'workflow_run' && github.run_attempt == 1 &&
+      github.repository == 'alliecatowo/glassy' && github.repository_id == vars.WIF_REPOSITORY_ID &&
+      github.ref_protected && github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'alliecatowo/glassy/.github/workflows/approvabot-pr.yml@refs/heads/main' &&
+      github.workflow_sha == github.sha && needs.report.outputs.base == github.sha &&
+      needs.report.outputs.pr == github.event.workflow_run.pull_requests[0].number &&
+      needs.report.outputs.head == github.event.workflow_run.head_sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      pull-requests: write
+      actions: read
+      contents: read
+    steps:
+      - name: Publish a verified GitHub Actions review
+        shell: python3 -I -B -S {0}
+        env:
+          CI_RUN: ${{ github.event.workflow_run.id }}
+          PR: ${{ needs.report.outputs.pr }}
+          HEAD_SHA: ${{ needs.report.outputs.head }}
+          BASE_SHA: ${{ needs.report.outputs.base }}
+          CLEAN: ${{ needs.report.outputs.clean }}
+          REPORT: ${{ needs.report.outputs.report }}
+          PUBLISH_TOKEN: ${{ github.token }}
+        run: |
+          import base64
+          import http.client
+          import json
+          import os
+          import re
+          import sys
+
+
+          def require(ok):
+              if not ok:
+                  raise ValueError()
+
+
+          class Unattachable(Exception):
+              """GitHub refused a review because a line comment did not resolve."""
+
+
+          def unique(pairs):
+              require(len(dict(pairs)) == len(pairs))
+              return dict(pairs)
+
+
+          def load(raw, pr, head, base):
+              """Recheck the whole report. It carries model text and is never trusted as Markdown."""
+              require(0 < len(raw) <= 64000)
+              review = json.loads(base64.b64decode(raw, validate=True).decode(), object_pairs_hook=unique)
+              require(set(review) == {"v", "pr", "head", "base", "body", "fallback", "comments"})
+              require([review["v"], str(review["pr"]), review["head"], review["base"]] == [1, pr, head, base])
+              for text in (review["body"], review["fallback"]):
+                  require(type(text) is str and len(text.encode()) <= 16000 and "<!--" not in text)
+              comments = review["comments"]
+              require(type(comments) is list and len(comments) <= 10)
+              for item in comments:
+                  require(set(item) == {"id", "path", "line", "side", "body"})
+                  name, text = item["path"], item["body"]
+                  require(re.fullmatch("[0-9a-f]{16}", item["id"]))
+                  require(type(item["line"]) is int and item["line"] > 0 and item["side"] in ("LEFT", "RIGHT"))
+                  require(type(name) is str and name and not re.search(r"[\x00-\x1f\x7f]", name))
+                  require(name[0] != "/" and ".." not in name.split("/"))
+                  require(type(text) is str and 0 < len(text.encode()) <= 8000 and "<!--" not in text)
+                  if "```" in text:
+                      require(item["side"] == "RIGHT" and not name.startswith(".github/"))
+                      require(text.count("```") == 2 and re.search(r"\n\n```suggestion\n[^\n]+\n```\Z", text))
+              require(len({item["id"] for item in comments}) == len(comments))
+              return review
+
+
+          def api(path, data=None):
+              conn = http.client.HTTPSConnection("api.github.com", timeout=15)
+              try:
+                  headers = {"Authorization": "Bearer " + os.environ["PUBLISH_TOKEN"],
+                             "User-Agent": "ApprovaBot", "Accept": "application/vnd.github+json",
+                             "Content-Type": "application/json", "X-GitHub-Api-Version": "2022-11-28"}
+                  conn.request("GET" if data is None else "POST", "/repos/alliecatowo/glassy" + path,
+                               body=None if data is None else json.dumps(data).encode(), headers=headers)
+                  response = conn.getresponse()
+                  if response.status == 422 and data is not None and data.get("comments"):
+                      raise Unattachable()
+                  require(response.status == 200)
+                  require('rel="next"' not in (response.getheader("Link") or ""))
+                  raw = response.read(2097153)
+                  require(len(raw) <= 2097152)
+                  return json.loads(raw)
+              finally:
+                  conn.close()
+
+
+          def green(e, api):
+              head = e["HEAD_SHA"]
+              # Any unfamiliar policy or classic branch protection leaves approvals to humans.
+              rules = api("/rules/branches/main")
+              if sorted({r["type"] for r in rules}) != ['deletion', 'non_fast_forward', 'required_status_checks']:
+                  return False
+              if [r.get("parameters") for r in rules if r["type"] == "pull_request"] != []:
+                  return False
+              expected = {'build / lint / test (ubuntu-latest)': None, 'build / lint / test (macos-latest)': None}
+              observed = {}
+              for rule in rules:
+                  if rule["type"] == "required_status_checks":
+                      for check in rule["parameters"]["required_status_checks"]:
+                          name, app = check["context"], check.get("integration_id")
+                          if name in observed and observed[name] != app:
+                              return False
+                          observed[name] = app
+              if observed != expected:
+                  return False
+              required = set(expected)
+              run = api(f"/actions/runs/{int(e['CI_RUN'])}")
+              if (run["workflow_id"] != 299163900 or run["path"] != ".github/workflows/ci.yml"
+                      or run["event"] != "pull_request" or run["status"] != "completed"
+                      or run["conclusion"] != "success" or run["head_sha"] != head
+                      or str(run["id"]) != e["CI_RUN"] or len(run["pull_requests"]) != 1
+                      or run["head_repository"]["full_name"] != "alliecatowo/glassy"
+                      or str(run["head_repository"]["id"]) != e["GITHUB_REPOSITORY_ID"]):
+                  return False
+              pair = run["pull_requests"][0]
+              if str(pair["number"]) != e["PR"] or pair["head"]["sha"] != head or pair["base"]["sha"] != e["BASE_SHA"]:
+                  return False
+              jobs = api(f"/actions/runs/{int(run['id'])}/jobs?per_page=100")["jobs"]
+              scoped = [j for j in jobs if j["name"] in required]
+              return (len(scoped) == len(required) and {j["name"] for j in scoped} == required
+                      and all(j["conclusion"] == "success" and j["head_sha"] == head
+                              and j["run_attempt"] == run["run_attempt"] for j in scoped))
+
+
+          def publish(e):
+              pr, head, base = e["PR"], e["HEAD_SHA"], e["BASE_SHA"]
+              require(re.fullmatch("[1-9][0-9]{0,8}", pr))
+              require(all(re.fullmatch("[0-9a-f]{40}", v) for v in (head, base)) and head != base)
+              require(e["GITHUB_SHA"] == e["GITHUB_WORKFLOW_SHA"] == base)
+              require(e["GITHUB_EVENT_NAME"] == "workflow_run" and e["GITHUB_RUN_ATTEMPT"] == "1")
+              require(e["CLEAN"] in ("true", "false"))
+              report = load(e["REPORT"], pr, head, base)
+              require(e["CLEAN"] != "true" or not (report["comments"] or report["body"] or report["fallback"]))
+              marker = f"<!-- approvabot:{pr}:{base}:{head} -->"
+              path = f"/pulls/{pr}"
+              reviews = api(path + "/reviews?per_page=100")
+              require(isinstance(reviews, list))
+              if any(r["user"]["login"] == "github-actions[bot]" and r["commit_id"] == head
+                     and (r["body"] or "").startswith(marker) for r in reviews):
+                  return "Already reported"
+              approve = (e["CLEAN"] == "true"
+                         and not any(r["state"] == "CHANGES_REQUESTED" for r in reviews) and green(e, api))
+              main = api("/branches/main")
+              require(main["protected"] is True and main["commit"]["sha"] == base)
+              live = api(path)
+              require(live["state"] == "open" and live["merged"] is False and live["number"] == int(pr))
+              require(live["base"]["ref"] == "main" and live["base"]["sha"] == base and live["head"]["sha"] == head)
+              for side in ("head", "base"):
+                  require(live[side]["repo"]["full_name"] == "alliecatowo/glassy")
+                  require(str(live[side]["repo"]["id"]) == e["GITHUB_REPOSITORY_ID"])
+              approve = (approve and live["draft"] is False and live["mergeable"] is True
+                         and live["mergeable_state"] == "clean" and main["protection"]["enabled"] is False)
+              event = "APPROVE" if approve else "COMMENT"
+              comments = [{"path": c["path"], "line": c["line"], "side": c["side"],
+                           "body": f"{c['body']}\n\n<!-- approvabot-finding:{c['id']} -->"}
+                          for c in report["comments"]]
+              if not approve and not comments and not report["body"]:
+                  return None
+              body = "No blocking findings." if approve else report["body"]
+              data = {"event": event, "commit_id": head, "body": marker + "\n" + body}
+              try:
+                  posted = api(path + "/reviews", dict(data, comments=comments) if comments else data)
+              except Unattachable:
+                  # Re-enter all freshness checks exactly once, without lines or approval.
+                  require(event == "COMMENT" and comments)
+                  report.update(body=report["fallback"], comments=[])
+                  encoded = base64.b64encode(json.dumps(report).encode()).decode()
+                  return publish(dict(e, REPORT=encoded, CLEAN="false"))
+              require(posted["commit_id"] == head and posted["user"]["login"] == "github-actions[bot]")
+              require(posted["state"] == ("APPROVED" if approve else "COMMENTED"))
+              return "Automated approval recorded" if approve else "Automated comment recorded"
+
+
+          if __name__ == "__main__":
+              try:
+                  print(publish(os.environ))
+              except BaseException:
+                  sys.exit("Publication unconfirmed. Inspect review history before any further action.")

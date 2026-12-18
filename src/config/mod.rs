@@ -182,11 +182,8 @@ impl Settings {
         let mut raw = parse::RawConfig::default();
 
         // 2. Load config file if it exists.
-        if let Some(path) = parse::path()
-            && let Ok(text) = std::fs::read_to_string(&path)
-        {
-            parse::parse_config_file(&text, &mut raw)
-                .with_context(|| format!("parsing {}", path.display()))?;
+        if let Some(path) = parse::path() {
+            load_config_file_into(&path, &mut raw)?;
         }
 
         // 2.5. Rescan the user-themes directory (`themes/` next to
@@ -220,7 +217,8 @@ impl Settings {
     /// activated, for the LIVE runtime profile switch (palette / keybind /
     /// settings panel). Unlike [`Settings::resolve`] this skips CLI parsing
     /// (there is none at runtime) and ignores the originally-passed `--profile`.
-    /// Returns an error if the file is missing or the profile is unknown.
+    /// A missing file yields defaults; returns an error if the file is
+    /// unreadable or malformed, or the profile is unknown.
     pub fn resolve_with_profile(profile: &str) -> Result<Settings> {
         let mut raw = Self::load_raw_from_file()?;
         raw.activate_profile(profile)?;
@@ -244,14 +242,147 @@ impl Settings {
     /// [`Self::resolve_base`] so both start from the identical base parse.
     fn load_raw_from_file() -> Result<parse::RawConfig> {
         let mut raw = parse::RawConfig::default();
-        if let Some(path) = parse::path()
-            && let Ok(text) = std::fs::read_to_string(&path)
-        {
-            parse::parse_config_file(&text, &mut raw)
-                .with_context(|| format!("parsing {}", path.display()))?;
+        if let Some(path) = parse::path() {
+            load_config_file_into(&path, &mut raw)?;
         }
         Ok(raw)
     }
+}
+
+/// Report a fatal startup error (e.g. a bad config file) where the user can
+/// see it. Always prints the full error chain to stderr; when stderr is not a
+/// terminal (Finder / Dock / desktop-entry launch) it also writes
+/// `glassy-error.log` next to the config file and shows a best-effort native
+/// dialog, since otherwise the app would silently fail to appear.
+pub fn report_startup_error(err: &anyhow::Error) {
+    use std::io::{self, IsTerminal};
+    let msg = format!("glassy: {err:#}");
+    eprintln!("{msg}");
+    let any_tty =
+        io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal();
+    let has_cli_args = has_non_launcher_args(std::env::args_os());
+    let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+    #[cfg(target_os = "macos")]
+    let has_display = true;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    #[cfg(not(unix))]
+    let has_display = false;
+    if !should_report_desktop_error(any_tty, has_cli_args, ci, has_display) {
+        return;
+    }
+    if let Some(dir) = parse::path().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) {
+        let _ = write_error_log(&dir, &msg);
+    }
+    show_error_dialog(&msg);
+}
+
+fn has_non_launcher_args<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter()
+        .skip(1)
+        .any(|a| !a.as_ref().to_str().is_some_and(|s| s.starts_with("-psn_")))
+}
+
+fn should_report_desktop_error(
+    any_tty: bool,
+    has_cli_args: bool,
+    ci: bool,
+    has_display: bool,
+) -> bool {
+    !any_tty && !has_cli_args && !ci && has_display
+}
+
+/// Write `msg` to `<dir>/glassy-error.log`, creating `dir` if needed.
+fn write_error_log(dir: &std::path::Path, msg: &str) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let log = dir.join("glassy-error.log");
+    // Replace the directory entry, never truncate a symlink or hard-link target.
+    use std::io::Write;
+    let tmp = dir.join(format!(".glassy-error.{}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut file = opts.open(&tmp)?;
+    let written = writeln!(file, "{msg}");
+    drop(file);
+    if let Err(err) = written.and_then(|_| std::fs::rename(&tmp, &log)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(log)
+}
+
+/// Best-effort native error dialog; failures (no dialog tool) are ignored.
+/// The message is passed as an argument, never interpolated into a script.
+fn show_error_dialog(msg: &str) {
+    #[cfg(unix)]
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display dialog (item 1 of argv) with title \"glassy\" buttons {\"OK\"} default button \"OK\" with icon stop",
+            "-e",
+            "end run",
+        ])
+        .arg(msg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let ok = Command::new("zenity")
+            .args(["--error", "--no-markup", "--title=glassy", "--text"])
+            .arg(msg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+        if !ok {
+            let _ = Command::new("kdialog")
+                .args(["--title", "glassy", "--error"])
+                .arg(msg)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = msg;
+}
+
+/// Read and parse the config file at `path` into `raw`. A missing file is
+/// normal (defaults apply); any other read failure (permissions, a directory,
+/// invalid UTF-8) is an error naming the file so the user can act on it. The
+/// file is never modified.
+fn load_config_file_into(path: &std::path::Path, raw: &mut parse::RawConfig) -> Result<()> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!(
+                "could not read config file {} (fix its permissions/contents or remove it)",
+                path.display()
+            )));
+        }
+    };
+    parse::parse_config_file(&text, raw).with_context(|| {
+        format!(
+            "invalid config file {} (fix the error or remove the file; it was left unchanged)",
+            path.display()
+        )
+    })
 }
 
 /// Read the names of every `[profile.NAME]` section defined in the on-disk config
@@ -287,6 +418,143 @@ pub fn parse_settings_str(text: &str) -> Result<Settings> {
 pub fn parse_config_file_bench(text: &str) -> Result<()> {
     let mut raw = parse::RawConfig::default();
     parse::parse_config_file(text, &mut raw)
+}
+
+#[cfg(test)]
+mod load_file_tests {
+    use super::{load_config_file_into, parse::RawConfig};
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("glassy-cfgload-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn desktop_error_feedback_skips_redirected_cli_and_ci() {
+        assert!(super::should_report_desktop_error(
+            false, false, false, true
+        ));
+        assert!(!super::should_report_desktop_error(
+            true, false, false, true
+        ));
+        assert!(!super::should_report_desktop_error(
+            false, true, false, true
+        ));
+        assert!(!super::should_report_desktop_error(
+            false, false, true, true
+        ));
+        assert!(!super::should_report_desktop_error(
+            false, false, false, false
+        ));
+        assert!(!super::has_non_launcher_args(["glassy"]));
+        assert!(!super::has_non_launcher_args(["glassy", "-psn_0_12345"]));
+        assert!(super::has_non_launcher_args(["glassy", "--version"]));
+    }
+
+    #[test]
+    fn error_log_written_with_full_chain_and_dir_created() {
+        let d = tmp("log").join("nested");
+        let mut raw = RawConfig::default();
+        let p = d.join("glassy.conf");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(&p, "show_tab_bar = sometimes\n").unwrap();
+        let err = load_config_file_into(&p, &mut raw).unwrap_err();
+        let msg = format!("glassy: {err:#}");
+        let log_dir = d.join("sub");
+        let log = super::write_error_log(&log_dir, &msg).unwrap();
+        let text = std::fs::read_to_string(log).unwrap();
+        assert!(text.contains("invalid config file"), "{text}");
+        assert!(
+            text.contains("show_tab_bar"),
+            "parse reason missing: {text}"
+        );
+        let _ = std::fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn error_log_replaces_links_without_modifying_their_targets() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tmp("links");
+        let target = d.join("glassy.conf");
+        let log = d.join("glassy-error.log");
+        std::fs::write(&target, "unchanged").unwrap();
+        symlink(&target, &log).unwrap();
+        super::write_error_log(&d, "first").unwrap();
+        assert!(!log.is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "unchanged");
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        std::fs::remove_file(&log).unwrap();
+        std::fs::hard_link(&target, &log).unwrap();
+        super::write_error_log(&d, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "unchanged");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "second\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn error_log_cleans_up_failed_replacement() {
+        let d = tmp("rename");
+        let log = d.join("glassy-error.log");
+        std::fs::create_dir(&log).unwrap();
+        assert!(super::write_error_log(&d, "fail").is_err());
+        assert!(log.is_dir());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn invalid_utf8_file_is_unreadable_error() {
+        let d = tmp("utf8");
+        let p = d.join("glassy.conf");
+        std::fs::write(&p, [0xff, 0xfe, 0x00]).unwrap();
+        let mut raw = RawConfig::default();
+        let err = format!("{:#}", load_config_file_into(&p, &mut raw).unwrap_err());
+        assert!(err.contains("could not read config file"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn missing_file_is_ok() {
+        let d = tmp("missing");
+        let mut raw = RawConfig::default();
+        assert!(load_config_file_into(&d.join("glassy.conf"), &mut raw).is_ok());
+    }
+
+    #[test]
+    fn unreadable_path_errors_naming_file() {
+        // A directory at the config path is a non-NotFound read failure.
+        let d = tmp("unreadable");
+        let p = d.join("glassy.conf");
+        std::fs::create_dir(&p).unwrap();
+        let mut raw = RawConfig::default();
+        let err = format!("{:#}", load_config_file_into(&p, &mut raw).unwrap_err());
+        assert!(err.contains("could not read config file"), "{err}");
+        assert!(err.contains("glassy.conf"), "{err}");
+    }
+
+    #[test]
+    fn malformed_file_errors_preserves_file_and_recovers() {
+        let d = tmp("malformed");
+        let p = d.join("glassy.conf");
+        std::fs::write(&p, "show_tab_bar = sometimes\n").unwrap();
+        let mut raw = RawConfig::default();
+        let err = format!("{:#}", load_config_file_into(&p, &mut raw).unwrap_err());
+        assert!(err.contains("invalid config file"), "{err}");
+        assert!(err.contains("glassy.conf"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "show_tab_bar = sometimes\n"
+        );
+        std::fs::write(&p, "show_tab_bar = on\n").unwrap();
+        let mut raw2 = RawConfig::default();
+        assert!(load_config_file_into(&p, &mut raw2).is_ok());
+    }
 }
 
 #[cfg(test)]

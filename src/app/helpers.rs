@@ -739,19 +739,18 @@ impl App {
             }
         }
 
-        // Command-finish notification + folding settings: plain flags/values,
-        // applied immediately (not a visual change, so no redraw needed).
+        // Command-finish notification + command-block chrome/folding settings.
         self.config.notify_command_finish = new_config.notify_command_finish;
         self.config.notify_command_threshold_ms = new_config.notify_command_threshold_ms;
-        if new_config.command_fold != self.config.command_fold {
-            self.config.command_fold = new_config.command_fold;
-            // If folding was just turned off, clear any active folds so the view
-            // reverts to fully-expanded output.
-            if !self.config.command_fold && self.fold_state.any() {
-                self.fold_state = command_blocks::FoldState::default();
-                self.dirty = true;
-                self.force_full_redraw = true;
-            }
+        if command_blocks::apply_command_blocks_reload(
+            &mut self.config,
+            &mut self.fold_state,
+            new_config.command_blocks,
+            new_config.command_badges,
+            new_config.command_fold,
+        ) {
+            self.dirty = true;
+            self.force_full_redraw = true;
         }
         if new_config.macos_option_as_alt != self.config.macos_option_as_alt {
             self.config.macos_option_as_alt = new_config.macos_option_as_alt;
@@ -1188,5 +1187,72 @@ mod tests {
                 assert_eq!(line.0 + display_offset, row_u as i32);
             }
         }
+    }
+
+    #[test]
+    fn build_grapheme_trans_flag_zwj_cluster() {
+        let mut t = make_term(16, 2);
+        type_str(&mut t, "\u{1F3F3}\u{FE0F}\u{200D}\u{26A7}\u{FE0F}X");
+        let mut row = Vec::new();
+        assert!(collect_display_row(t.grid(), 0, 0, &mut row));
+        let line = row[0].point.line.0;
+        let (combiners, consumed) = build_grapheme(&row, 0, line);
+        assert_eq!(row[0].cell.c, '\u{1F3F3}');
+        assert_eq!(consumed, 2);
+        assert!(
+            combiners.contains(&'\u{200D}'),
+            "combiners must contain ZWJ: {combiners:?}"
+        );
+        assert!(
+            combiners.contains(&'\u{26A7}'),
+            "combiners must contain '⚧': {combiners:?}"
+        );
+        assert_eq!(row[2].cell.c, 'X');
+    }
+
+    #[test]
+    fn build_grapheme_technologist_zwj_cluster_legacy_wcwidth() {
+        // Under legacy per-codepoint wcwidth (without DEC Mode 2027), 👨 and 💻
+        // each occupy 2 grid cells, so build_grapheme merges the ZWJ sequence
+        // across all 4 cells while leaving 'X' at col 4.
+        let mut t = make_term(16, 2);
+        type_str(&mut t, "\u{1F468}\u{200D}\u{1F4BB}X");
+        let mut row = Vec::new();
+        assert!(collect_display_row(t.grid(), 0, 0, &mut row));
+        let line = row[0].point.line.0;
+        let (combiners, consumed) = build_grapheme(&row, 0, line);
+        assert_eq!(row[0].cell.c, '\u{1F468}');
+        assert_eq!(consumed, 4);
+        assert!(
+            combiners.contains(&'\u{200D}'),
+            "combiners must contain ZWJ: {combiners:?}"
+        );
+        assert!(
+            combiners.contains(&'\u{1F4BB}'),
+            "combiners must contain '💻': {combiners:?}"
+        );
+        assert_eq!(row[4].cell.c, 'X');
+    }
+
+    #[test]
+    fn build_grapheme_cjk_wide_and_ascii_single() {
+        let mut t = make_term(16, 2);
+        type_str(&mut t, "漢X\nAX");
+
+        let mut row0 = Vec::new();
+        assert!(collect_display_row(t.grid(), 0, 0, &mut row0));
+        let (cjk_comb, cjk_consumed) = build_grapheme(&row0, 0, row0[0].point.line.0);
+        assert_eq!(row0[0].cell.c, '漢');
+        assert_eq!(cjk_consumed, 2);
+        assert!(cjk_comb.is_empty());
+        assert_eq!(row0[2].cell.c, 'X');
+
+        let mut row1 = Vec::new();
+        assert!(collect_display_row(t.grid(), 1, 0, &mut row1));
+        let (asc_comb, asc_consumed) = build_grapheme(&row1, 0, row1[0].point.line.0);
+        assert_eq!(row1[0].cell.c, 'A');
+        assert_eq!(asc_consumed, 1);
+        assert!(asc_comb.is_empty());
+        assert_eq!(row1[1].cell.c, 'X');
     }
 }

@@ -121,6 +121,7 @@ jobs:
   build-linux-x86_64:
     name: Build — Linux x86_64
     needs: [resolve-version]
+    if: github.ref != 'refs/heads/main' || github.event_name != 'push' || needs.resolve-version.outputs.is_new == 'true'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ needs.resolve-version.outputs.version }}
@@ -187,7 +188,7 @@ jobs:
         working-directory: dist
         run: sha256sum * > SHA256SUMS
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: linux-x86_64
           path: dist/
@@ -201,6 +202,7 @@ jobs:
   build-linux-aarch64:
     name: Build — Linux aarch64
     needs: [resolve-version]
+    if: github.ref != 'refs/heads/main' || github.event_name != 'push' || needs.resolve-version.outputs.is_new == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -237,7 +239,7 @@ jobs:
           cp target/aarch64-unknown-linux-gnu/release/${{ env.BIN }} \
              dist/${{ env.BIN }}-aarch64-linux
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: linux-aarch64
           path: dist/
@@ -259,6 +261,7 @@ jobs:
   build-macos:
     name: Build — macOS (.app + .dmg, ${{ matrix.arch }})
     needs: [resolve-version]
+    if: github.ref != 'refs/heads/main' || github.event_name != 'push' || needs.resolve-version.outputs.is_new == 'true'
     runs-on: macos-latest
     # macOS CI is green, so this is a required job (no continue-on-error): the
     # .app/.dmg pairs ship as first-class release assets. If a future macOS
@@ -469,7 +472,7 @@ jobs:
           # Apple ID secrets (APPLE_TEAM_ID, APPLE_ID, APPLE_APP_PASSWORD)
           # are configured.
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: macos-${{ matrix.arch }}
           path: |
@@ -573,7 +576,7 @@ jobs:
           } > /tmp/release-notes.md
 
       - name: Create / update GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: glassy ${{ steps.meta.outputs.tag }}

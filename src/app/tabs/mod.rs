@@ -82,6 +82,8 @@ impl App {
             last_click: None,
             hovered_link: None,
             clipboard: None,
+            #[cfg(target_os = "macos")]
+            pasted_images: image_paste::PastedImages::default(),
             bell_flash_until: None,
             audio_bell: AudioBell::new(),
             dirty: false,
@@ -130,6 +132,7 @@ impl App {
             broadcast_input: false,
             hints: None,
             fold_state: command_blocks::FoldState::default(),
+            fold_owner: (0, 0, 0),
             minimap_cache: Default::default(),
             minimap_dragging: false,
             // Quake state is armed lazily in `resumed()` once the window exists

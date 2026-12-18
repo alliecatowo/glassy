@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::num::NonZeroUsize;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -206,6 +206,21 @@ impl PendingInput {
     }
 }
 
+/// Propagate any observed primary-screen line rotations to the per-session
+/// inline-image store and OSC 133/633 prompt/command-block tracker.
+fn apply_primary_scroll(
+    observer: &mut super::scroll::PrimaryScrollObserver,
+    images: &FairMutex<ImageStore>,
+    prompts: &Mutex<PromptTracker>,
+) {
+    if let Some((scrolled, primary_hist)) = observer.take_scroll() {
+        images.lock().scrolled(scrolled, primary_hist);
+        if let Ok(mut p) = prompts.lock() {
+            p.scrolled(scrolled, primary_hist);
+        }
+    }
+}
+
 /// PTY read/parse loop: waits on the master fd, drains control messages, reads
 /// available bytes, taps image/OSC sequences, and feeds the rest to the VT parser.
 ///
@@ -238,7 +253,7 @@ pub(crate) fn run_loop(
     prompts: Arc<Mutex<PromptTracker>>,
     overline: Arc<Mutex<crate::pty::overline::OverlineTracker>>,
     sync_active: Arc<AtomicBool>,
-    last_history: Arc<AtomicUsize>,
+    resize_gen: Arc<AtomicU64>,
 ) {
     let mut processor: Processor = Processor::new();
     let mut tap = crate::image::StreamTap::new();
@@ -281,7 +296,8 @@ pub(crate) fn run_loop(
 
     let mut events = Events::with_capacity(NonZeroUsize::new(PTY_POLL_EVENTS_CAP).unwrap());
     let mut buf = vec![0u8; PTY_READ_BUF];
-    let mut last_alt = false;
+    let mut scroll_observer =
+        super::scroll::PrimaryScrollObserver::new(term.lock().grid().screen_lines());
     // Set true on paths where the session must close (EOF / read error /
     // SIGCHLD ChildEvent::Exited / unrecoverable poller rearm failure). A
     // UI-initiated shutdown must NOT report an exit back to the UI.
@@ -319,6 +335,11 @@ pub(crate) fn run_loop(
     // place of glassy's own grid-scrape. `None` when no 633;E has arrived since
     // the last `C` (either a 133-only session, or between commands).
     let mut pending_e_cmdline: Option<String> = None;
+    // Stateful VT-stream scanner for primary-screen full erases (`CSI 2J`/`3J`)
+    // and terminal reset (`ESC c`), tracking inline alt-screen transitions
+    // (`?1049`, matching `vte 0.15.0` / `alacritty_terminal 0.26.0`) across
+    // read boundaries so TUI clears never wipe primary-screen command blocks.
+    let mut erase_scanner = scan::PrimaryEraseScanner::new();
     // ---- End command-zone capture -----------------------------------------------
 
     'main: loop {
@@ -356,18 +377,15 @@ pub(crate) fn run_loop(
             let mut flushed_vte = false;
             if processor.sync_timeout().sync_timeout().is_some() {
                 let mut t = term.lock();
-                processor.stop_sync(&mut *t);
-                let alt = t
-                    .mode()
-                    .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
-                let hist = t.grid().history_size();
-                let prev_hist = last_history.load(Ordering::Relaxed);
-                if alt != last_alt {
-                    last_alt = alt;
-                } else if hist > prev_hist {
-                    images.lock().scrolled(hist - prev_hist, hist);
+                scroll_observer.sync_resize(&*t, resize_gen.load(Ordering::Acquire));
+                {
+                    let mut tracked = super::scroll::TrackedTerm {
+                        term: &mut *t,
+                        observer: &mut scroll_observer,
+                    };
+                    processor.stop_sync(&mut tracked);
                 }
-                last_history.store(hist, Ordering::Relaxed);
+                apply_primary_scroll(&mut scroll_observer, &images, &prompts);
                 flushed_vte = true;
             }
             sync_open = false;
@@ -492,6 +510,20 @@ pub(crate) fn run_loop(
                                             None => {}
                                         }
 
+                                        // Wipe stale OSC 133/633 prompt/command-block rows
+                                        // on primary-screen full erase (`CSI 2J`/`3J`)
+                                        // or terminal reset (`ESC c`), while tracking
+                                        // alt-screen transitions across reads so a TUI
+                                        // clearing the alternate screen preserves primary
+                                        // command blocks.
+                                        if erase_scanner.scan(&bytes) {
+                                            if let Ok(mut p) = prompts.lock() {
+                                                p.clear();
+                                            }
+                                            cmd_start = None;
+                                            last_command = None;
+                                            pending_e_cmdline = None;
+                                        }
                                         // A full screen erase (CSI 2J / 3J) or terminal
                                         // reset (RIS, ESC c) wipes the content images sit
                                         // on, so drop placements at that point in the
@@ -519,51 +551,58 @@ pub(crate) fn run_loop(
                                                 );
                                             }
                                         }
-                                        // Feed the bytes through the overline tracker,
-                                        // which advances the real parser while recording
-                                        // SGR 53 overline coverage (alacritty has no
-                                        // overline flag). Falls back to a plain advance for
-                                        // streams with no overline activity.
-                                        if let Ok(mut o) = overline.lock() {
-                                            o.advance(&mut *term, &mut processor, &bytes);
-                                        } else {
-                                            processor.advance(&mut *term, &bytes);
-                                        }
-                                        // Reconcile with vte's internal sync buffer:
-                                        // 1) If our scanner saw `?2026l` (including combined
-                                        //    forms like `?1004;2026l` that vte's literal ESU
-                                        //    matcher skips), flush vte immediately.
-                                        // 2) If vte entered sync via a `?2026h` split across
-                                        //    two reads that our single-chunk scanner couldn't
-                                        //    see, mirror that into `sync_open` / `sync_active`.
-                                        let vte_in_sync =
-                                            processor.sync_timeout().sync_timeout().is_some();
-                                        if !sync_open && vte_in_sync {
-                                            if scan::scan_sync_2026_state(&bytes) == Some(false) {
-                                                processor.stop_sync(&mut *term);
+                                        // Feed the bytes through the overline tracker +
+                                        // cap-safe scroll observer, advancing the real
+                                        // parser while recording SGR 53 overline coverage
+                                        // and exact primary-screen line rotations.
+                                        scroll_observer.sync_resize(
+                                            &*term,
+                                            resize_gen.load(Ordering::Acquire),
+                                        );
+                                        {
+                                            let mut tracked = super::scroll::TrackedTerm {
+                                                term: &mut *term,
+                                                observer: &mut scroll_observer,
+                                            };
+                                            if let Ok(mut o) = overline.lock() {
+                                                o.advance_tracked(
+                                                    &mut tracked,
+                                                    &mut processor,
+                                                    &bytes,
+                                                );
                                             } else {
-                                                sync_open = true;
-                                                sync_deadline.get_or_insert_with(|| {
-                                                    Instant::now() + SYNC_TIMEOUT
-                                                });
-                                                sync_active.store(true, Ordering::Release);
+                                                processor.advance(&mut tracked, &bytes);
+                                            }
+                                            // Reconcile with vte's internal sync buffer:
+                                            // 1) If our scanner saw `?2026l` (including combined
+                                            //    forms like `?1004;2026l` that vte's literal ESU
+                                            //    matcher skips), flush vte immediately.
+                                            // 2) If vte entered sync via a `?2026h` split across
+                                            //    two reads that our single-chunk scanner couldn't
+                                            //    see, mirror that into `sync_open` / `sync_active`.
+                                            let vte_in_sync =
+                                                processor.sync_timeout().sync_timeout().is_some();
+                                            if !sync_open && vte_in_sync {
+                                                if scan::scan_sync_2026_state(&bytes) == Some(false)
+                                                {
+                                                    processor.stop_sync(&mut tracked);
+                                                } else {
+                                                    sync_open = true;
+                                                    sync_deadline.get_or_insert_with(|| {
+                                                        Instant::now() + SYNC_TIMEOUT
+                                                    });
+                                                    sync_active.store(true, Ordering::Release);
+                                                }
                                             }
                                         }
-                                        // Text that scrolled into history carries its
-                                        // inline images with it.
-                                        // (Entering/leaving the alt screen swaps in a grid
-                                        // with a different history; that is not a scroll.)
-                                        let alt = term.mode().contains(
-                                            alacritty_terminal::term::TermMode::ALT_SCREEN,
+                                        // Text that scrolled upward carries both its inline
+                                        // images and its OSC 133/633 prompt/command-block rows
+                                        // with it (both below and at the scrollback cap).
+                                        apply_primary_scroll(
+                                            &mut scroll_observer,
+                                            &images,
+                                            &prompts,
                                         );
-                                        let hist = term.grid().history_size();
-                                        let prev_hist = last_history.load(Ordering::Relaxed);
-                                        if alt != last_alt {
-                                            last_alt = alt;
-                                        } else if hist > prev_hist {
-                                            images.lock().scrolled(hist - prev_hist, hist);
-                                        }
-                                        last_history.store(hist, Ordering::Relaxed);
                                         did_process = true;
                                     }
                                     crate::image::TapEvent::Display(p) => {
@@ -586,13 +625,17 @@ pub(crate) fn run_loop(
                                         proxy.send_user(crate::pty::UserEvent::Cwd(proxy.id, path));
                                     }
                                     crate::image::TapEvent::SemanticMark(mark, exit, source) => {
+                                        if term.mode().contains(
+                                            alacritty_terminal::term::TermMode::ALT_SCREEN,
+                                        ) || erase_scanner.is_alt_screen()
+                                        {
+                                            continue;
+                                        }
                                         if !mark_guard.accept(source) {
                                             continue;
                                         }
-                                        let row = {
-                                            let c = term.renderable_content();
-                                            c.cursor.point.line.0 + c.display_offset as i32
-                                        };
+                                        let cur = term.grid().cursor.point;
+                                        let row = cur.line.0;
                                         match mark {
                                             'A' => {
                                                 if let Ok(mut p) = prompts.lock() {
@@ -600,15 +643,19 @@ pub(crate) fn run_loop(
                                                 }
                                             }
                                             'B' => {
-                                                let cur = term.grid().cursor.point;
                                                 cmd_start = Some(super::cmdzone::CmdStart {
                                                     line: cur.line.0,
                                                     col: cur.column.0,
                                                 });
                                             }
                                             'C' => {
+                                                let output_row = if cur.column.0 > 0 {
+                                                    cur.line.0.saturating_add(1)
+                                                } else {
+                                                    cur.line.0
+                                                };
                                                 if let Ok(mut p) = prompts.lock() {
-                                                    p.command_started(row, Instant::now());
+                                                    p.command_started(output_row, Instant::now());
                                                 }
                                                 let cmd = match pending_e_cmdline.take() {
                                                     Some(cmd) => {
@@ -616,11 +663,10 @@ pub(crate) fn run_loop(
                                                         Some(cmd)
                                                     }
                                                     None => cmd_start.take().and_then(|start| {
-                                                        let end = term.grid().cursor.point;
                                                         super::cmdzone::read_command_zone(
                                                             term.grid(),
                                                             start,
-                                                            end,
+                                                            cur,
                                                         )
                                                     }),
                                                 };
@@ -660,6 +706,12 @@ pub(crate) fn run_loop(
                                         ));
                                     }
                                     crate::image::TapEvent::CommandLine(cmd) => {
+                                        if term.mode().contains(
+                                            alacritty_terminal::term::TermMode::ALT_SCREEN,
+                                        ) || erase_scanner.is_alt_screen()
+                                        {
+                                            continue;
+                                        }
                                         if mark_guard.allows(crate::image::MarkSource::Osc633) {
                                             pending_e_cmdline = Some(cmd);
                                         }
@@ -759,7 +811,15 @@ pub(crate) fn run_loop(
     // exited mid-`?2026h` bracket) before reporting exit.
     if processor.sync_timeout().sync_timeout().is_some() {
         let mut t = term.lock();
-        processor.stop_sync(&mut *t);
+        scroll_observer.sync_resize(&*t, resize_gen.load(Ordering::Acquire));
+        {
+            let mut tracked = super::scroll::TrackedTerm {
+                term: &mut *t,
+                observer: &mut scroll_observer,
+            };
+            processor.stop_sync(&mut tracked);
+        }
+        apply_primary_scroll(&mut scroll_observer, &images, &prompts);
         sync_pending_wakeup = true;
     }
     sync_active.store(false, Ordering::Release);

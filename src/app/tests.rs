@@ -21,6 +21,37 @@ fn strip_layout(
 }
 
 #[test]
+fn menu_paste_with_open_overlay_never_reaches_child() {
+    // Edit > Paste / ⌘V arrives via `run_key_action`, skipping the keyboard
+    // overlay checks, so routing must keep it out of the shell (and away from
+    // the macOS image-to-PNG path) whenever an overlay owns input.
+    use super::keys::{PasteTarget, paste_target};
+    assert_eq!(paste_target(false, false, false, false), PasteTarget::Child);
+    assert_eq!(
+        paste_target(true, false, false, false),
+        PasteTarget::Palette
+    );
+    assert_eq!(paste_target(false, true, false, false), PasteTarget::Search);
+    assert_eq!(
+        paste_target(false, false, true, false),
+        PasteTarget::Consume
+    );
+    assert_eq!(paste_target(false, false, false, true), PasteTarget::Rename);
+    // Same precedence as `handle_keyboard_parts`: palette > find > hints > rename.
+    assert_eq!(paste_target(true, true, true, true), PasteTarget::Palette);
+    assert_eq!(paste_target(false, true, true, true), PasteTarget::Search);
+    assert_eq!(paste_target(false, false, true, true), PasteTarget::Consume);
+    for bits in 1u8..16 {
+        let t = paste_target(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+        assert_ne!(
+            t,
+            PasteTarget::Child,
+            "overlay state {bits:04b} leaked to child"
+        );
+    }
+}
+
+#[test]
 fn context_menu_entries_group_with_separators() {
     // The rich right-click menu, with no selection: Copy is present but
     // disabled; separators fall on every group boundary (clipboard | buffer |
@@ -150,6 +181,21 @@ fn move_in_order_reorders() {
     assert_eq!(v, vec![40, 20, 30, 10]);
     move_in_order(&mut v, 9, 0); // out of range: no-op
     assert_eq!(v, vec![40, 20, 30, 10]);
+}
+
+#[test]
+fn background_exit_prunes_tab_order() {
+    use super::input::remove_from_tab_order;
+    let mut order = vec![0, 1, 2];
+    // Background tab 1 exits: its id leaves the order, neighbours keep position.
+    assert!(remove_from_tab_order(&mut order, 1));
+    assert_eq!(order, vec![0, 2]);
+    // Unknown / already-removed id is a no-op.
+    assert!(!remove_from_tab_order(&mut order, 1));
+    assert_eq!(order, vec![0, 2]);
+    // Removing a non-active tab never empties the order below the active tab.
+    assert!(remove_from_tab_order(&mut order, 2));
+    assert_eq!(order, vec![0]);
 }
 
 use alacritty_terminal::term::TermMode;

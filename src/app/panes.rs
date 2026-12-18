@@ -275,6 +275,12 @@ impl App {
             }
             self.active_id = new_focus;
         }
+        // The focused pane drives the chip/window title, but `active_title` still
+        // holds the CLOSED pane's OSC title. Adopt the promoted pane's last known
+        // title now (read before a collapse drops the group) rather than waiting
+        // for the survivor to emit a fresh OSC title, which an idle shell may
+        // never do (#93).
+        self.active_title = Self::promoted_pane_title(&mut g.others_titles, closing, new_focus);
         // Collapse back to single-pane if only one leaf remains.
         if g.layout.len() == 1 {
             self.panes = None;
@@ -288,9 +294,26 @@ impl App {
         } else {
             self.resize_panes();
         }
+        // Push the adopted title to the native window (custom tab names still win
+        // inside `composed_window_title`).
+        self.update_window_title();
         self.reset_pointer_state();
         self.force_full_redraw = true;
         self.mark_dirty(event_loop);
+    }
+
+    /// The title the promoted pane should show once `closing` is removed from a
+    /// split: the survivor's last OSC title from `titles` (empty when it never
+    /// sent one, so the window falls back to its process name rather than the
+    /// dead pane's title). Also drops the closed pane's stale entry. Pure so the
+    /// collapse is unit-testable without a window or PTYs.
+    pub(crate) fn promoted_pane_title(
+        titles: &mut HashMap<usize, String>,
+        closing: usize,
+        survivor: usize,
+    ) -> String {
+        titles.remove(&closing);
+        titles.get(&survivor).cloned().unwrap_or_default()
     }
 
     /// Look up a pane id in the active tab by the pointer position, returning the
@@ -772,5 +795,68 @@ mod header_geometry_tests {
             h: 10,
         };
         assert_eq!(App::pane_body_rect(tiny), tiny);
+    }
+}
+
+#[cfg(test)]
+mod close_pane_title_tests {
+    use super::*;
+
+    /// The window-title primary label the native title would show for a tab whose
+    /// focused-pane OSC title is `osc` (process fallback fixed to `zsh`).
+    fn primary(custom: Option<&str>, osc: &str) -> String {
+        window_title_primary(custom, osc, || Some("zsh".to_string()))
+    }
+
+    #[test]
+    fn two_pane_collapse_adopts_survivor_title_immediately() {
+        // REGRESSION (#93): two panes with distinct OSC titles; the focused pane 4
+        // exits. The window must show the survivor's last title right away, not
+        // the dead pane's, without the survivor emitting a new OSC title.
+        let mut titles =
+            HashMap::from([(2, "Fixture 2".to_string()), (4, "Fixture 4".to_string())]);
+        let active_title = App::promoted_pane_title(&mut titles, 4, 2);
+        assert_eq!(active_title, "Fixture 2");
+        assert_eq!(primary(None, &active_title), "Fixture 2");
+        // The closed pane's stale entry is gone; the survivor's is untouched.
+        assert!(!titles.contains_key(&4));
+        assert_eq!(titles.get(&2).map(String::as_str), Some("Fixture 2"));
+    }
+
+    #[test]
+    fn collapse_to_untitled_survivor_falls_back_to_process_not_dead_title() {
+        // A survivor that never sent an OSC title (seeded empty on split/restore)
+        // yields an empty title, so the window shows the process name rather than
+        // keeping the exited pane's title.
+        let mut titles = HashMap::from([(2, String::new()), (4, "Fixture 4".to_string())]);
+        let active_title = App::promoted_pane_title(&mut titles, 4, 2);
+        assert_eq!(active_title, "");
+        assert_eq!(primary(None, &active_title), "zsh");
+        // A survivor with no stored entry at all behaves the same.
+        let mut sparse = HashMap::from([(4, "Fixture 4".to_string())]);
+        assert_eq!(App::promoted_pane_title(&mut sparse, 4, 2), "");
+    }
+
+    #[test]
+    fn custom_tab_name_keeps_precedence_after_collapse() {
+        let mut titles =
+            HashMap::from([(2, "Fixture 2".to_string()), (4, "Fixture 4".to_string())]);
+        let active_title = App::promoted_pane_title(&mut titles, 4, 2);
+        assert_eq!(primary(Some("Build"), &active_title), "Build");
+        // A blank custom name does not mask the adopted OSC title.
+        assert_eq!(primary(Some("   "), &active_title), "Fixture 2");
+    }
+
+    #[test]
+    fn window_title_primary_precedence() {
+        assert_eq!(primary(Some("Build"), "vim"), "Build");
+        assert_eq!(primary(None, "  vim  "), "vim");
+        assert_eq!(primary(None, "   "), "zsh");
+        assert_eq!(window_title_primary(None, "", || None), "Glassy");
+        // The process lookup is skipped entirely when a title is available.
+        assert_eq!(
+            window_title_primary(None, "vim", || panic!("process consulted")),
+            "vim"
+        );
     }
 }

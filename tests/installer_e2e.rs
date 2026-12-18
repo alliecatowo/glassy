@@ -75,13 +75,21 @@ impl InstallerSandbox {
     }
 
     fn run_installer(&self, extra_env: &[(&str, &str)], path_override: Option<&str>) -> Output {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
         let base_url = format!("file://{}/", self.fixture.display());
+        let mut env = Vec::with_capacity(extra_env.len() + 2);
+        env.push(("GLASSY_TAG", "v0.6.2-fixture"));
+        env.push(("GLASSY_DOWNLOAD_BASE_URL", base_url.as_str()));
+        env.extend_from_slice(extra_env);
+        self.run_installer_raw(&env, path_override)
+    }
+
+    fn run_installer_raw(&self, extra_env: &[(&str, &str)], path_override: Option<&str>) -> Output {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
         let mut cmd = Command::new("bash");
         cmd.arg(&script);
         cmd.env("HOME", &self.home);
-        cmd.env("GLASSY_TAG", "v0.6.2-fixture");
-        cmd.env("GLASSY_DOWNLOAD_BASE_URL", &base_url);
+        cmd.env_remove("GLASSY_TAG");
+        cmd.env_remove("GLASSY_DOWNLOAD_BASE_URL");
         cmd.env_remove("INSTALL_DIR");
         cmd.env_remove("NO_MODIFY_PATH");
         cmd.env_remove("GLASSY_INSECURE");
@@ -126,6 +134,26 @@ fn run_stub(bin: &Path) -> String {
     let out = Command::new(bin).output().expect("run installed stub");
     assert!(out.status.success(), "installed stub exited non-zero");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn find_standard_tool(name: &str) -> PathBuf {
+    let mut dirs: Vec<PathBuf> = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var).filter(|p| p.is_absolute()));
+    }
+    for fallback in ["/usr/local/bin", "/opt/homebrew/bin"] {
+        dirs.push(PathBuf::from(fallback));
+    }
+    for dir in dirs {
+        let candidate = dir.join(name);
+        if matches!(
+            std::fs::metadata(&candidate),
+            Ok(meta) if meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+        ) {
+            return candidate;
+        }
+    }
+    panic!("required standard tool not found: {name}");
 }
 
 #[test]
@@ -338,5 +366,273 @@ fn installer_repeat_upgrade_replaces_binary_atomically_without_leftovers() {
         entries,
         vec!["glassy".to_string()],
         "repeat installs must leave zero stray staging files"
+    );
+}
+
+#[test]
+fn installer_normalizes_trailing_slashes_for_path_and_install_output() {
+    let sb = InstallerSandbox::new("slashes");
+    let (asset, sha) = sb.write_asset("glassy-fixture slashes");
+    sb.write_sums(&format!("{sha}  {asset}\n"));
+
+    let dir = sb.root.join("custom-bin");
+    let dir_str = dir.display().to_string();
+    let expected_installed = format!("installed to {dir_str}/glassy");
+
+    // Case 1: INSTALL_DIR has trailing slashes while PATH entry does not.
+    let dir_with_slashes = format!("{dir_str}///");
+    let path_without_slash = format!("{dir_str}:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    let out1 = sb.run_installer(
+        &[("INSTALL_DIR", &dir_with_slashes)],
+        Some(&path_without_slash),
+    );
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        out1.status.success(),
+        "install with trailing slashes in INSTALL_DIR failed:\nstdout:\n{stdout1}\nstderr:\n{stderr1}"
+    );
+    assert!(
+        stdout1.contains(&expected_installed),
+        "expected normalized install path '{expected_installed}' in stdout:\n{stdout1}"
+    );
+    assert!(
+        !stdout1.contains("//glassy"),
+        "install output must not contain double slashes:\n{stdout1}"
+    );
+    assert!(
+        !stdout1.contains("is not on your PATH"),
+        "must recognize normalized INSTALL_DIR on PATH:\n{stdout1}"
+    );
+
+    // Case 2: INSTALL_DIR has no trailing slash while PATH entry has one.
+    let path_with_slash = format!("{dir_str}/:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    let out2 = sb.run_installer(&[("INSTALL_DIR", &dir_str)], Some(&path_with_slash));
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        out2.status.success(),
+        "install with trailing slash in PATH failed:\nstdout:\n{stdout2}\nstderr:\n{stderr2}"
+    );
+    assert!(
+        stdout2.contains(&expected_installed),
+        "expected normalized install path '{expected_installed}' in stdout:\n{stdout2}"
+    );
+    assert!(
+        !stdout2.contains("//glassy"),
+        "install output must not contain double slashes:\n{stdout2}"
+    );
+    assert!(
+        !stdout2.contains("is not on your PATH"),
+        "must recognize PATH entry with trailing slash:\n{stdout2}"
+    );
+    assert_eq!(run_stub(&dir.join("glassy")), "glassy-fixture slashes");
+}
+
+#[test]
+fn installer_validates_tag_and_hints_v_prefix_on_missing_release() {
+    let sb = InstallerSandbox::new("tag-validation");
+    let install_dir = sb.root.join("bin");
+    let install_dir_str = install_dir.display().to_string();
+
+    // Even when a fixture asset exists, invalid tags must fail before any download.
+    let (asset, sha) = sb.write_asset("glassy-fixture should-not-install");
+    sb.write_sums(&format!("{sha}  {asset}\n"));
+
+    for bad_tag in ["../escape", "v1.0?q=1", "v1 2"] {
+        let out = sb.run_installer(
+            &[("GLASSY_TAG", bad_tag), ("INSTALL_DIR", &install_dir_str)],
+            None,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "invalid tag '{bad_tag}' must be rejected"
+        );
+        assert!(
+            stderr.contains("invalid GLASSY_TAG"),
+            "expected invalid GLASSY_TAG error for '{bad_tag}', got:\n{stderr}"
+        );
+        assert!(
+            !stdout.contains("Downloading binary"),
+            "invalid tag '{bad_tag}' must fail before downloading:\n{stdout}"
+        );
+        assert!(!install_dir.join("glassy").exists());
+    }
+
+    // Missing asset with a tag lacking the leading 'v' prints a helpful hint.
+    let empty_fixture = sb.root.join("empty-fixture");
+    std::fs::create_dir_all(&empty_fixture).expect("create empty fixture dir");
+    let empty_base_url = format!("file://{}/", empty_fixture.display());
+    let out = sb.run_installer_raw(
+        &[
+            ("GLASSY_TAG", "0.6.2"),
+            ("GLASSY_DOWNLOAD_BASE_URL", &empty_base_url),
+            ("INSTALL_DIR", &install_dir_str),
+        ],
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "missing asset must fail, stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Hint: release tags start with 'v' (e.g. GLASSY_TAG=v0.6.2)"),
+        "expected leading-'v' hint in stderr:\n{stderr}"
+    );
+    assert!(!install_dir.join("glassy").exists());
+}
+
+#[test]
+fn installer_latest_tag_curl_failure_prints_recovery_hint() {
+    let sb = InstallerSandbox::new("latest-tag-fail");
+    let shim_dir = sb.root.join("shim-bin");
+    std::fs::create_dir_all(&shim_dir).expect("create shim dir");
+    let curl_shim = shim_dir.join("curl");
+    std::fs::write(&curl_shim, "#!/bin/sh\nexit 22\n").expect("write curl shim");
+    std::fs::set_permissions(&curl_shim, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod curl shim");
+
+    let path_with_shim = format!(
+        "{}:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
+        shim_dir.display()
+    );
+    let out = sb.run_installer_raw(&[], Some(&path_with_shim));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "failing curl during latest tag lookup must exit non-zero"
+    );
+    assert!(
+        stderr.contains("could not determine latest release tag — set GLASSY_TAG manually"),
+        "expected recovery hint in stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn installer_cleans_stage_file_on_mv_failure_and_reports_uncreatable_dir() {
+    let sb = InstallerSandbox::new("install-errors");
+    let (asset, sha) = sb.write_asset("glassy-fixture err");
+    sb.write_sums(&format!("{sha}  {asset}\n"));
+
+    // (a) Uncreatable install directory (parent path component is a regular file).
+    let blocker = sb.root.join("blocker");
+    std::fs::write(&blocker, "not a directory\n").expect("write blocker file");
+    let impossible_dir = blocker.join("bin");
+    let impossible_dir_str = impossible_dir.display().to_string();
+    let out_mkdir = sb.run_installer(&[("INSTALL_DIR", &impossible_dir_str)], None);
+    let stderr_mkdir = String::from_utf8_lossy(&out_mkdir.stderr);
+    assert!(
+        !out_mkdir.status.success(),
+        "uncreatable INSTALL_DIR must fail"
+    );
+    assert!(
+        stderr_mkdir.contains("cannot create install directory")
+            && stderr_mkdir.contains("INSTALL_DIR"),
+        "expected cannot create install directory + INSTALL_DIR hint:\n{stderr_mkdir}"
+    );
+
+    // (b) Existing non-empty directory at target path -> stage file must be cleaned up.
+    let custom_dir = sb.root.join("custom-dir");
+    let conflicting_dir = custom_dir.join("glassy");
+    std::fs::create_dir_all(&conflicting_dir).expect("create conflicting target dir");
+    std::fs::write(conflicting_dir.join("keep"), "keep\n").expect("write sentinel file");
+    let custom_dir_str = custom_dir.display().to_string();
+
+    let out_mv = sb.run_installer(&[("INSTALL_DIR", &custom_dir_str)], None);
+    let stderr_mv = String::from_utf8_lossy(&out_mv.stderr);
+    assert!(
+        !out_mv.status.success(),
+        "conflicting target directory must fail, stdout:\n{}\nstderr:\n{stderr_mv}",
+        String::from_utf8_lossy(&out_mv.stdout)
+    );
+    assert!(
+        stderr_mv.contains("cannot replace existing target"),
+        "expected cannot replace existing target error:\n{stderr_mv}"
+    );
+
+    let leftovers: Vec<String> = std::fs::read_dir(&custom_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("glassy.new."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "expected zero leftover stage files in custom_dir, found: {leftovers:?}"
+    );
+    assert!(
+        conflicting_dir.join("keep").is_file(),
+        "existing directory contents must not be clobbered"
+    );
+    let moved_inside: Vec<String> = std::fs::read_dir(&conflicting_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("glassy.new."))
+        .collect();
+    assert!(
+        moved_inside.is_empty(),
+        "stage file must not be moved inside conflicting directory: {moved_inside:?}"
+    );
+}
+
+#[test]
+fn installer_missing_hash_tool_refuses_by_default_and_never_claims_verified_with_insecure() {
+    let sb = InstallerSandbox::new("no-hash-tool");
+    let (asset, sha) = sb.write_asset("glassy-fixture no-hash");
+    sb.write_sums(&format!("{sha}  {asset}\n"));
+
+    let bin_no_hash = sb.root.join("bin-no-hash");
+    std::fs::create_dir_all(&bin_no_hash).expect("create bin-no-hash");
+    for tool in [
+        "curl", "mktemp", "uname", "awk", "sed", "tr", "mkdir", "chmod", "install", "mv", "rm",
+        "bash",
+    ] {
+        let target = find_standard_tool(tool);
+        std::os::unix::fs::symlink(&target, bin_no_hash.join(tool))
+            .unwrap_or_else(|e| panic!("symlink {tool} -> {}: {e}", target.display()));
+    }
+
+    let install_dir = sb.root.join("install-bin");
+    let install_dir_str = install_dir.display().to_string();
+    let restricted_path = bin_no_hash.display().to_string();
+
+    // Without GLASSY_INSECURE=1: fails closed and does not install.
+    let denied = sb.run_installer(&[("INSTALL_DIR", &install_dir_str)], Some(&restricted_path));
+    let denied_stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        !denied.status.success(),
+        "missing hash tool must fail closed by default"
+    );
+    assert!(
+        denied_stderr.contains("sha256sum / shasum not found")
+            && denied_stderr.contains("Refusing to install"),
+        "expected fail-closed missing-hash-tool diagnostic:\n{denied_stderr}"
+    );
+    assert!(!install_dir.join("glassy").exists());
+
+    // With GLASSY_INSECURE=1: succeeds with warning and NEVER claims checksum verified.
+    let allowed = sb.run_installer(
+        &[("INSTALL_DIR", &install_dir_str), ("GLASSY_INSECURE", "1")],
+        Some(&restricted_path),
+    );
+    let allowed_stdout = String::from_utf8_lossy(&allowed.stdout);
+    let allowed_stderr = String::from_utf8_lossy(&allowed.stderr);
+    assert!(
+        allowed.status.success(),
+        "GLASSY_INSECURE=1 should allow install without hash tool:\nstdout:\n{allowed_stdout}\nstderr:\n{allowed_stderr}"
+    );
+    assert!(
+        allowed_stderr.contains("continuing because GLASSY_INSECURE=1"),
+        "expected GLASSY_INSECURE=1 warning in stderr:\n{allowed_stderr}"
+    );
+    assert!(
+        !allowed_stdout.contains("checksum verified"),
+        "must NEVER print 'checksum verified' when no hash tool ran:\n{allowed_stdout}"
+    );
+    assert_eq!(
+        run_stub(&install_dir.join("glassy")),
+        "glassy-fixture no-hash"
     );
 }

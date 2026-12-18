@@ -3,7 +3,7 @@
 use alacritty_terminal::tty::Shell;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::app::Config;
@@ -660,6 +660,28 @@ fn peek_loaded_snapshot() -> Option<String> {
     last_loaded_slot().lock().ok().and_then(|g| g.clone())
 }
 
+/// Read the current config text for a read-modify-write update ([`save`],
+/// [`save_into_section`], [`remove_section`], [`rename_section`]).
+///
+/// Only a genuinely MISSING file is treated as empty (a fresh config is about to
+/// be created). Any other failure — permission denied, a directory in the way,
+/// or bytes that aren't valid UTF-8 (`InvalidData`) — is returned as an error so
+/// the caller aborts BEFORE writing: substituting `""` there would make the
+/// subsequent atomic write replace the user's existing file with only the
+/// updated keys, silently destroying everything else in it.
+fn read_config_for_update(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "reading config {} (left unchanged; fix or move the file, then retry)",
+                path.display()
+            )
+        }),
+    }
+}
+
 /// Persist `updates` (`(key, value)` pairs) into the config file's TOP-LEVEL
 /// scope, preserving all other lines, comments, and ordering. A key already
 /// present is updated in place; a missing key is appended before the first
@@ -668,14 +690,20 @@ fn peek_loaded_snapshot() -> Option<String> {
 /// changes survive a restart.
 pub fn save(updates: &[(&str, String)]) -> Result<()> {
     let path = config_path().context("no config path (HOME/XDG unset)")?;
+    save_at(&path, updates)
+}
+
+/// [`save`] against an explicit `path` — split out so tests can drive the real
+/// read-modify-write I/O against a temp file instead of the user's config.
+fn save_at(path: &Path, updates: &[(&str, String)]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("creating config dir {}", dir.display()))?;
     }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_config_for_update(path)?;
     let protected = protect_against_external_edit(&existing, None, updates);
     let out = merge_config(&existing, &protected);
-    crate::fsutil::atomic_write(&path, &out)
+    crate::fsutil::atomic_write(path, &out)
         .with_context(|| format!("writing config {}", path.display()))?;
     record_loaded_snapshot(&out);
     Ok(())
@@ -703,14 +731,23 @@ pub fn save(updates: &[(&str, String)]) -> Result<()> {
 /// Creates the parent directory and file if needed.
 pub fn save_into_section(section: Option<&str>, updates: &[(&str, String)]) -> Result<()> {
     let path = config_path().context("no config path (HOME/XDG unset)")?;
+    save_into_section_at(&path, section, updates)
+}
+
+/// [`save_into_section`] against an explicit `path` (testable; see [`save_at`]).
+fn save_into_section_at(
+    path: &Path,
+    section: Option<&str>,
+    updates: &[(&str, String)],
+) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("creating config dir {}", dir.display()))?;
     }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_config_for_update(path)?;
     let protected = protect_against_external_edit(&existing, section, updates);
     let out = merge_into_section(&existing, section, &protected);
-    crate::fsutil::atomic_write(&path, &out)
+    crate::fsutil::atomic_write(path, &out)
         .with_context(|| format!("writing config {}", path.display()))?;
     record_loaded_snapshot(&out);
     Ok(())
@@ -725,9 +762,14 @@ pub fn save_into_section(section: Option<&str>, updates: &[(&str, String)]) -> R
 /// matched case-sensitively, the name after it case-insensitively.
 pub fn remove_section(name: &str) -> Result<()> {
     let path = config_path().context("no config path (HOME/XDG unset)")?;
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    remove_section_at(&path, name)
+}
+
+/// [`remove_section`] against an explicit `path` (testable; see [`save_at`]).
+fn remove_section_at(path: &Path, name: &str) -> Result<()> {
+    let existing = read_config_for_update(path)?;
     let out = remove_section_text(&existing, name);
-    crate::fsutil::atomic_write(&path, &out)
+    crate::fsutil::atomic_write(path, &out)
         .with_context(|| format!("writing config {}", path.display()))?;
     record_loaded_snapshot(&out);
     Ok(())
@@ -740,9 +782,14 @@ pub fn remove_section(name: &str) -> Result<()> {
 /// function performs the surgery only). Pure logic in [`rename_section_text`].
 pub fn rename_section(old: &str, new: &str) -> Result<()> {
     let path = config_path().context("no config path (HOME/XDG unset)")?;
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    rename_section_at(&path, old, new)
+}
+
+/// [`rename_section`] against an explicit `path` (testable; see [`save_at`]).
+fn rename_section_at(path: &Path, old: &str, new: &str) -> Result<()> {
+    let existing = read_config_for_update(path)?;
     let out = rename_section_text(&existing, old, new);
-    crate::fsutil::atomic_write(&path, &out)
+    crate::fsutil::atomic_write(path, &out)
         .with_context(|| format!("writing config {}", path.display()))?;
     record_loaded_snapshot(&out);
     Ok(())
@@ -1804,6 +1851,162 @@ pub(super) fn parse_shell(value: &str) -> Option<Shell> {
 }
 
 #[cfg(test)]
+mod update_io_tests {
+    //! Issue #91: the four read-modify-write paths (`save`, `save_into_section`,
+    //! `remove_section`, `rename_section`) used to treat ANY read failure as an
+    //! empty file, so a Save over an existing-but-unreadable `glassy.conf`
+    //! replaced it with just the changed keys. These drive the real file I/O
+    //! (via the path-taking `*_at` cores, never the user's `config_path()`)
+    //! against per-test temp dirs.
+    //!
+    //! Global-state note: failures return before `protect_against_external_edit`
+    //! / `record_loaded_snapshot` run. The new-file success cases do touch the
+    //! process-global load snapshot, so they use a key and profile name no other
+    //! test's config contains — a key absent from whatever baseline a parallel
+    //! test left behind is always forwarded (see `filter_updates_against_baseline`).
+    use super::*;
+
+    /// Not valid UTF-8 (a lone Latin-1 `é` and a stray `0xFF 0xFE`), but
+    /// otherwise a plausible hand-edited config the user would hate to lose.
+    const INVALID_UTF8: &[u8] =
+        b"# my settings caf\xe9\ntheme = dracula\n\xff\xfe\n[profile.work]\nopacity = 0.8\n";
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "glassy-config-update-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Write the invalid fixture into a fresh scratch dir; returns (dir, file).
+    fn invalid_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let d = scratch(name);
+        let p = d.join("glassy.conf");
+        std::fs::write(&p, INVALID_UTF8).unwrap();
+        (d, p)
+    }
+
+    /// The failed update must: return an error naming the read, the file, and
+    /// that it was left alone (this text reaches the Settings toast via `{e:#}`);
+    /// carry the underlying `InvalidData` cause; leave the file byte-for-byte
+    /// intact; and never start an atomic write (no stray temp file).
+    fn assert_rejected_and_preserved(dir: &Path, path: &Path, result: Result<()>) {
+        let err = result.expect_err("update over an invalid-UTF-8 config must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("reading config"), "unclear error: {msg}");
+        assert!(msg.contains(&path.display().to_string()), "no path: {msg}");
+        assert!(msg.contains("left unchanged"), "no reassurance: {msg}");
+        let io = err
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .expect("root cause should be the io::Error");
+        assert_eq!(io.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(path).unwrap(), INVALID_UTF8);
+        let names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["glassy.conf"], "unexpected files: {names:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_preserves_invalid_utf8_file() {
+        let (d, p) = invalid_fixture("save-invalid");
+        let r = save_at(&p, &[("theme", "nord".to_string())]);
+        assert_rejected_and_preserved(&d, &p, r);
+    }
+
+    #[test]
+    fn save_into_section_top_level_preserves_invalid_utf8_file() {
+        let (d, p) = invalid_fixture("section-top-invalid");
+        let r = save_into_section_at(&p, None, &[("theme", "nord".to_string())]);
+        assert_rejected_and_preserved(&d, &p, r);
+    }
+
+    #[test]
+    fn save_into_section_profile_preserves_invalid_utf8_file() {
+        let (d, p) = invalid_fixture("section-profile-invalid");
+        let r = save_into_section_at(&p, Some("work"), &[("opacity", "0.5".to_string())]);
+        assert_rejected_and_preserved(&d, &p, r);
+    }
+
+    #[test]
+    fn remove_section_preserves_invalid_utf8_file() {
+        let (d, p) = invalid_fixture("remove-invalid");
+        let r = remove_section_at(&p, "work");
+        assert_rejected_and_preserved(&d, &p, r);
+    }
+
+    #[test]
+    fn rename_section_preserves_invalid_utf8_file() {
+        let (d, p) = invalid_fixture("rename-invalid");
+        let r = rename_section_at(&p, "work", "office");
+        assert_rejected_and_preserved(&d, &p, r);
+    }
+
+    /// A non-`NotFound` read error other than bad UTF-8 (a directory sitting
+    /// where the file should be) is also surfaced as a read failure, not
+    /// mistaken for "no config yet".
+    #[test]
+    fn save_reports_non_notfound_read_error() {
+        let d = scratch("save-dir-in-way");
+        let p = d.join("glassy.conf");
+        std::fs::create_dir(&p).unwrap();
+        let err = save_at(&p, &[("theme", "nord".to_string())]).unwrap_err();
+        assert!(format!("{err:#}").contains("reading config"), "{err:#}");
+        assert!(p.is_dir(), "the obstructing directory must be left alone");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_creates_truly_new_file_and_parent_dir() {
+        let d = scratch("save-new");
+        let p = d.join("nested").join("glassy.conf");
+        save_at(&p, &[("issue91_probe_save", "created".to_string())]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "issue91_probe_save = created\n"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_into_section_creates_truly_new_file_with_profile() {
+        let d = scratch("section-new");
+        let p = d.join("nested").join("glassy.conf");
+        save_into_section_at(
+            &p,
+            Some("issue91probe"),
+            &[("issue91_probe_section", "created".to_string())],
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("[profile.issue91probe]"), "{text:?}");
+        assert!(text.contains("issue91_probe_section = created"), "{text:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Pre-existing behavior, deliberately unchanged by #91: with no file yet,
+    /// remove/rename are no-op text surgeries on `""` and still write that
+    /// (empty) result rather than erroring.
+    #[test]
+    fn remove_and_rename_on_missing_file_still_succeed() {
+        let d = scratch("missing-remove-rename");
+        let p = d.join("glassy.conf");
+        remove_section_at(&p, "work").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"");
+        std::fs::remove_file(&p).unwrap();
+        rename_section_at(&p, "work", "office").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
 mod merge_tests {
     //! Exhaustive coverage for `merge_config` / `save_into_section`'s underlying
     //! `merge_into_section`: a bug here silently corrupts a user's config file on
@@ -2394,10 +2597,9 @@ font_size = 12
     // plain argument rather than reading the process-global snapshot recorded
     // by `parse_config_file`, so these tests exercise the exact same filtering
     // logic `save`/`save_into_section` use without contending over shared
-    // global state with other tests running in parallel — the same reason
-    // `save`/`save_into_section` themselves (env/fs-dependent) are untested
-    // directly elsewhere in this module, in favor of the pure `merge_config`/
-    // `merge_into_section` they wrap.
+    // global state with other tests running in parallel. (The file-I/O wrappers
+    // are covered separately in `update_io_tests` via their path-taking `*_at`
+    // cores, scoped to read-failure / new-file behavior.)
     // -----------------------------------------------------------------------
 
     #[test]
