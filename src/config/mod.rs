@@ -301,7 +301,20 @@ fn should_report_desktop_error(
 fn write_error_log(dir: &std::path::Path, msg: &str) -> std::io::Result<std::path::PathBuf> {
     std::fs::create_dir_all(dir)?;
     let log = dir.join("glassy-error.log");
-    std::fs::write(&log, format!("{msg}\n"))?;
+    // Replace the directory entry, never truncate a symlink or hard-link target.
+    use std::io::Write;
+    let tmp = dir.join(format!(".glassy-error.{}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut file = opts.open(&tmp)?;
+    let written = writeln!(file, "{msg}");
+    drop(file);
+    if let Err(err) = written.and_then(|_| std::fs::rename(&tmp, &log)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(log)
 }
 
@@ -458,6 +471,41 @@ mod load_file_tests {
             "parse reason missing: {text}"
         );
         let _ = std::fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn error_log_replaces_links_without_modifying_their_targets() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tmp("links");
+        let target = d.join("glassy.conf");
+        let log = d.join("glassy-error.log");
+        std::fs::write(&target, "unchanged").unwrap();
+        symlink(&target, &log).unwrap();
+        super::write_error_log(&d, "first").unwrap();
+        assert!(!log.is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "unchanged");
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        std::fs::remove_file(&log).unwrap();
+        std::fs::hard_link(&target, &log).unwrap();
+        super::write_error_log(&d, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "unchanged");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "second\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn error_log_cleans_up_failed_replacement() {
+        let d = tmp("rename");
+        let log = d.join("glassy-error.log");
+        std::fs::create_dir(&log).unwrap();
+        assert!(super::write_error_log(&d, "fail").is_err());
+        assert!(log.is_dir());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
