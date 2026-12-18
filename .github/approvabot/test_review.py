@@ -50,6 +50,8 @@ class TestReview(unittest.TestCase):
         self.run_info = deepcopy(RUN)
         self.bot_reviews = []
         self.messages = 0
+        self.exchanges = 0
+        self.bot_comments = []
         self.verdict = dict(schema_version="1.0", defensive_review_only=True, reviewed_head_sha=HEAD,
                             reviewed_base_sha=BASE, verdict="PASS", summary="Looks fine", findings=[])
 
@@ -63,6 +65,7 @@ class TestReview(unittest.TestCase):
                 "/actions/runs/10/jobs?per_page=100": {"jobs": JOBS},
                 "/branches/main": {"protected": True, "commit": {"sha": BASE}},
                 "/pulls/9/reviews?per_page=100": self.bot_reviews,
+                "/pulls/9/comments?per_page=100&sort=created&direction=desc": self.bot_comments,
                 "/contents/.github/workflows/ci.yml?ref=" + HEAD: {"sha": "c" * 40},
                 "/contents/.github/workflows/ci.yml?ref=" + BASE: {"sha": "c" * 40},
             }
@@ -77,6 +80,7 @@ class TestReview(unittest.TestCase):
             return {"value": "synthetic.not.real"}
         self.assertEqual((host, method), ("api.anthropic.com", "POST"))
         if path == "/v1/oauth/token":
+            self.exchanges += 1
             return dict(token_type="Bearer", access_token="sk-ant-oat01-example",
                         scope="workspace:inference", expires_in=60)
         self.assertEqual(path, "/v1/messages")
@@ -93,18 +97,25 @@ class TestReview(unittest.TestCase):
                     usage=dict(input_tokens=800, output_tokens=90))
 
     def test_clean(self):
-        self.assertIn("Clean", review.report(*review.review(ENV)))
+        report, clean = review.review(ENV)
+        self.assertTrue(clean)
+        self.assertEqual((report["body"], report["fallback"], report["comments"]), ("", "", []))
         self.assertEqual((self.messages, self.pr), (1, []))
 
     def test_finding_requires_changed_line(self):
         finding = dict(file="example.py", line=1, side="RIGHT", evidence="value = 2",
                        severity="high", category="correctness", title="Wrong limit",
                        description="Value is too high", recommendation="Restore the limit")
+        finding["suggestion"] = {"original": "value = 2", "replacement": "value = 1"}
         self.verdict["findings"] = [finding]
-        summary = review.report(*review.review(ENV))
-        self.assertIn("Needs attention", summary)
-        self.assertIn("example.py:1", summary)
-        self.assertNotIn("value = 2", summary)
+        report, clean = review.review(ENV)
+        self.assertFalse(clean)
+        self.assertEqual(report["body"], "")
+        self.assertIn(f"https://github.com/{review.REPO}/blob/{HEAD}/example.py#L1", report["fallback"])
+        self.assertNotIn("value = 2", report["fallback"])
+        inline, = report["comments"]
+        self.assertEqual((inline["path"], inline["line"], inline["side"]), ("example.py", 1, "RIGHT"))
+        self.assertIn("```suggestion\nvalue = 1\n```", inline["body"])
 
     def test_invalid_finding(self):
         self.verdict["findings"] = [dict(file="example.py", line=2, side="RIGHT", evidence="fake",
@@ -162,6 +173,24 @@ class TestReview(unittest.TestCase):
         self.diff["files"][0]["patch"] = None
         self.assertRaises(ValueError, review.review, ENV)
         self.assertEqual(self.messages, 0)
+
+    def test_complete_patch_over_old_raw_limit_reaches_bounded_request(self):
+        self.diff["files"][0]["patch"] += "x" * 14000
+        report, clean = review.review(ENV)
+        self.assertTrue(clean)
+        self.assertEqual((self.exchanges, self.messages), (1, 1))
+        self.assertEqual(report["comments"], [])
+
+    def test_review_stops_at_verified_phase_before_identity_exchange(self):
+        for text in ("x" * 22000, " PRIVATE KEY-----"):
+            self.pr = [deepcopy(PR) for _ in range(3)]
+            self.diff = deepcopy(DIFF)
+            self.diff["files"][0]["patch"] += text
+            phases = []
+            with self.subTest(size=len(text)), self.assertRaises(ValueError):
+                review.review(ENV, phases.append)
+            self.assertEqual(phases[-1], "prompt safety and request size")
+            self.assertEqual((self.exchanges, self.messages), (0, 0))
 
     def test_large_patch(self):
         self.diff["files"][0]["patch"] += "x" * review.MAX_PATCH_BYTES

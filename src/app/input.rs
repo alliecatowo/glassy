@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Drop tab `id` from the stable display order. Returns true if it was present.
+pub(super) fn remove_from_tab_order(order: &mut Vec<usize>, id: usize) -> bool {
+    let before = order.len();
+    order.retain(|&t| t != id);
+    order.len() != before
+}
+
 impl App {
     /// Handle a child shell exit for pane `id`: close exactly that pane. A
     /// non-focused pane of the active tab collapses out of the split; the active
@@ -58,8 +65,8 @@ impl App {
             }
         }
         // A background tab's focused pane (id == tab id): drop the whole tab,
-        // shutting down any sibling panes it owned. (Matches the pre-split
-        // behaviour, which left `tab_order` untouched here.)
+        // shutting down any sibling panes it owned. Its id must also leave
+        // `tab_order`, otherwise it lingers as a blank, unclickable ghost tab.
         if let Some(bi) = self.background.iter().position(|s| s.id == id) {
             let s = self.background.remove(bi);
             if let Some(g) = s.panes {
@@ -67,7 +74,9 @@ impl App {
                     p.shutdown();
                 }
             }
+            remove_from_tab_order(&mut self.tab_order, id);
             self.update_window_title();
+            self.mark_dirty(event_loop);
         }
     }
 
@@ -358,7 +367,6 @@ impl App {
         if self.pty.is_none() {
             return;
         }
-        let bracketed = self.term_mode().contains(TermMode::BRACKETED_PASTE);
         #[cfg(target_os = "macos")]
         let text = self.clipboard().map(|cb| cb.get_text()).and_then(|text| {
             match self
@@ -373,27 +381,20 @@ impl App {
             }
         });
         #[cfg(not(target_os = "macos"))]
-        let text = self.clipboard().and_then(|cb| match cb.get_text() {
-            Ok(t) => Some(t),
-            Err(e) => {
-                log::debug!("clipboard paste failed: {e}");
-                None
-            }
-        });
-        if let (Some(text), Some(pty)) = (text, self.pty.as_ref()) {
-            pty.term.lock().scroll_display(Scroll::Bottom);
-            // Honor broadcast input: a paste while broadcasting reaches every
-            // pane of a split tab, matching the typed-input fan-out.
-            if self.broadcast_input
-                && let Some(g) = self.panes.as_ref()
-            {
-                pty.paste(&text, bracketed);
-                for other in g.others.values() {
-                    other.paste(&text, bracketed);
-                }
-            } else {
-                pty.paste(&text, bracketed);
-            }
+        let text = self.clipboard_text();
+        if let Some(text) = text {
+            self.paste_text(&text);
+        }
+    }
+
+    fn paste_text(&self, text: &str) {
+        if let Some(pty) = self.pty.as_ref() {
+            paste_to_panes(
+                pty,
+                self.panes.as_ref().map(|g| &g.others),
+                self.broadcast_input,
+                text,
+            );
         }
     }
 
@@ -432,26 +433,12 @@ impl App {
         // Try PRIMARY first via arboard's GetExtLinux trait.
         use arboard::{GetExtLinux, LinuxClipboardKind};
         let primary_text: Option<String> = if let Some(cb) = self.clipboard() {
-            cb.get()
-                .clipboard(LinuxClipboardKind::Primary)
-                .text()
-                .ok()
-                .filter(|t| !t.is_empty())
+            cb.get().clipboard(LinuxClipboardKind::Primary).text().ok()
         } else {
             None
         };
-        if let Some(text) = primary_text {
-            // Paste PRIMARY text directly.
-            let bracketed = self.term_mode().contains(TermMode::BRACKETED_PASTE);
-            if let Some(pty) = self.pty.as_ref() {
-                pty.term
-                    .lock()
-                    .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
-                pty.paste(&text, bracketed);
-            }
-        } else {
-            // PRIMARY unavailable: fall back to standard clipboard.
-            self.paste_clipboard();
+        if let Some(text) = preferred_paste(primary_text, || self.clipboard_text()) {
+            self.paste_text(&text);
         }
     }
 
@@ -696,9 +683,185 @@ pub fn selection_to_html(text: &str) -> String {
     format!("<pre style=\"font-family:monospace;white-space:pre\">{body}</pre>")
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn preferred_paste(
+    primary: Option<String>,
+    fallback: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    primary.filter(|text| !text.is_empty()).or_else(fallback)
+}
+
+fn paste_to_panes(
+    focused: &Pty,
+    others: Option<&HashMap<usize, Pty>>,
+    broadcast: bool,
+    text: &str,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let others = select_paste_targets(broadcast, others);
+    fan_out_paste(
+        focused,
+        &others,
+        text,
+        |p| {
+            let mut term = p.term.lock();
+            term.scroll_display(Scroll::Bottom);
+            term.mode().contains(TermMode::BRACKETED_PASTE)
+        },
+        |p, t, b| p.paste(t, b),
+    );
+}
+
+/// Parked panes that should also receive a paste: all of them when
+/// broadcasting in a split tab, none otherwise (or when there is no split).
+fn select_paste_targets<T>(
+    broadcast: bool,
+    others: Option<&std::collections::HashMap<usize, T>>,
+) -> Vec<&T> {
+    match others {
+        Some(map) if broadcast => map.values().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Send `text` to `focused` and then every pane in `others` (empty when not
+/// broadcasting), asking `bracketed_of` for each pane's own bracketed-paste
+/// mode. Shared by Ctrl-V and middle-click so both behave identically.
+fn fan_out_paste<T>(
+    focused: &T,
+    others: &[&T],
+    text: &str,
+    bracketed_of: impl Fn(&T) -> bool,
+    mut send: impl FnMut(&T, &str, bool),
+) {
+    send(focused, text, bracketed_of(focused));
+    for p in others {
+        send(p, text, bracketed_of(p));
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::selection_to_html;
+    use super::{fan_out_paste, select_paste_targets, selection_to_html};
+    use std::collections::HashMap;
+
+    #[cfg(unix)]
+    #[test]
+    fn primary_and_fallback_paste_reach_real_ptys_exactly_once() {
+        use crate::pty::{EventProxy, Pty, UserEvent};
+        use alacritty_terminal::{tty::Shell, vte::ansi::CursorShape};
+        use std::sync::mpsc::{self, Receiver};
+        use std::time::{Duration, Instant};
+
+        fn title(rx: &Receiver<UserEvent>) -> String {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("PTY response")
+                {
+                    UserEvent::Title(_, value) => return value,
+                    UserEvent::ChildExit(_) => panic!("fixture stopped before reporting input"),
+                    _ => {}
+                }
+            }
+        }
+
+        fn pane(id: usize, mode: &str) -> (Pty, Receiver<UserEvent>) {
+            // Each newline is a barrier. Report the exact bytes preceding it as
+            // hex, including an empty line for a pane that received no paste.
+            let script = r#"
+                stty raw -echo || exit 1
+                printf '\033[?2004%s\033]2;ready\007' "$1"
+                while IFS= read -r line; do
+                    hex=$(printf '%s' "$line" | od -An -tx1 | tr -d '[:space:]')
+                    printf '\033]2;bytes:%s\007' "$hex"
+                done
+            "#;
+            let shell = Shell::new(
+                "/bin/sh".into(),
+                vec!["-c".into(), script.into(), "fixture".into(), mode.into()],
+            );
+            let (tx, rx) = mpsc::channel();
+            let pty = Pty::spawn_with_proxy(
+                EventProxy::from_sender(tx, id),
+                80,
+                24,
+                10,
+                20,
+                Some(shell),
+                Some(std::env::temp_dir()),
+                100,
+                "",
+                CursorShape::Block,
+                false,
+                HashMap::from([
+                    ("HOME".into(), "/nonexistent".into()),
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                ]),
+            )
+            .unwrap();
+            assert_eq!(title(&rx), "ready");
+            (pty, rx)
+        }
+
+        let (focused, active) = pane(1, "h");
+        let (other, parked) = pane(2, "l");
+        let panes = HashMap::from([(2, other)]);
+        for broadcast in [false, true] {
+            for (primary, expected) in [(Some("P"), "50"), (Some(""), "43"), (None, "43")] {
+                let text = super::preferred_paste(primary.map(str::to_owned), || Some("C".into()))
+                    .unwrap();
+                super::paste_to_panes(&focused, Some(&panes), broadcast, &text);
+                focused.write(vec![b'\n']);
+                panes[&2].write(vec![b'\n']);
+                assert_eq!(
+                    title(&active),
+                    format!("bytes:1b5b3230307e{expected}1b5b3230317e")
+                );
+                assert_eq!(
+                    title(&parked),
+                    format!("bytes:{}", if broadcast { expected } else { "" })
+                );
+            }
+        }
+        focused.shutdown();
+        panes[&2].shutdown();
+    }
+
+    #[test]
+    fn paste_targets_follow_broadcast_and_split_state() {
+        let map: HashMap<usize, u8> = HashMap::from([(1, 10), (2, 20)]);
+        let mut on: Vec<u8> = select_paste_targets(true, Some(&map))
+            .into_iter()
+            .copied()
+            .collect();
+        on.sort();
+        assert_eq!(on, vec![10, 20]);
+        assert!(select_paste_targets(false, Some(&map)).is_empty());
+        assert!(select_paste_targets::<u8>(true, None).is_empty());
+    }
+
+    // Panes modelled as (id, bracketed).
+    fn run(focused: (u8, bool), others: &[(u8, bool)]) -> Vec<(u8, bool)> {
+        let refs: Vec<&(u8, bool)> = others.iter().collect();
+        let mut got = Vec::new();
+        fan_out_paste(&focused, &refs, "x", |p| p.1, |p, _, b| got.push((p.0, b)));
+        got
+    }
+
+    #[test]
+    fn paste_broadcast_reaches_every_pane_with_own_bracketed_mode() {
+        let got = run((1, true), &[(2, false), (3, true)]);
+        assert_eq!(got, vec![(1, true), (2, false), (3, true)]);
+    }
+
+    #[test]
+    fn paste_without_broadcast_reaches_only_focused_pane() {
+        assert_eq!(run((1, false), &[]), vec![(1, false)]);
+    }
 
     #[test]
     fn html_escapes_special_chars() {
