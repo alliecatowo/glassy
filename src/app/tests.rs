@@ -152,6 +152,21 @@ fn move_in_order_reorders() {
     assert_eq!(v, vec![40, 20, 30, 10]);
 }
 
+#[test]
+fn background_exit_prunes_tab_order() {
+    use super::input::remove_from_tab_order;
+    let mut order = vec![0, 1, 2];
+    // Background tab 1 exits: its id leaves the order, neighbours keep position.
+    assert!(remove_from_tab_order(&mut order, 1));
+    assert_eq!(order, vec![0, 2]);
+    // Unknown / already-removed id is a no-op.
+    assert!(!remove_from_tab_order(&mut order, 1));
+    assert_eq!(order, vec![0, 2]);
+    // Removing a non-active tab never empties the order below the active tab.
+    assert!(remove_from_tab_order(&mut order, 2));
+    assert_eq!(order, vec![0]);
+}
+
 use alacritty_terminal::term::TermMode;
 
 use super::os_title;
