@@ -14,8 +14,10 @@ use tempfile::{Builder, TempDir};
 
 use super::dragdrop::quote_path_for_shell;
 
-const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TIFF_IFDS: usize = 64;
+const MAX_TIFF_IFD_ENTRIES: usize = 4096;
 
 /// Keep pasted attachment paths readable while this terminal instance runs.
 /// The directory and every image inside are removed when the app drops it.
@@ -66,7 +68,7 @@ impl PastedImages {
 }
 
 fn validate_png(bytes: &[u8]) -> io::Result<()> {
-    if bytes.len() > MAX_PNG_BYTES {
+    if bytes.len() > MAX_IMAGE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "clipboard image exceeds the PNG size limit",
@@ -101,7 +103,7 @@ pub(super) fn read_clipboard_png() -> Option<Vec<u8>> {
         // Pasteboard access is synchronous on Glassy's main event-loop thread.
         let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
         if let Some(png) = unsafe { pasteboard.dataForType(NSPasteboardTypePNG) } {
-            return (png.len() <= MAX_PNG_BYTES).then(|| png.bytes().to_vec());
+            return (png.len() <= MAX_IMAGE_BYTES).then(|| png.bytes().to_vec());
         }
         let tiff = unsafe { pasteboard.dataForType(NSPasteboardTypeTIFF) }?;
         tiff_to_png(&tiff)
@@ -109,20 +111,196 @@ pub(super) fn read_clipboard_png() -> Option<Vec<u8>> {
 }
 
 fn tiff_to_png(tiff: &NSData) -> Option<Vec<u8>> {
-    if tiff.len() > MAX_PNG_BYTES {
+    if tiff.is_empty() || tiff.len() > MAX_IMAGE_BYTES {
         return None;
     }
+    // AppKit decodes TIFF data while creating the bitmap representation. Inspect
+    // the classic TIFF directory dimensions first so a small compressed image
+    // is screened against the pixel budget before conversion.
+    let tiff_bytes = tiff.bytes();
+    let (expected_width, expected_height) = tiff_dimensions(tiff_bytes).ok()?;
     let bitmap = unsafe { NSBitmapImageRep::imageRepWithData(tiff) }?;
     let width = usize::try_from(unsafe { bitmap.pixelsWide() }).ok()?;
     let height = usize::try_from(unsafe { bitmap.pixelsHigh() }).ok()?;
-    let decoded_bytes = width.checked_mul(height)?.checked_mul(4)?;
-    if decoded_bytes == 0 || decoded_bytes > MAX_DECODED_BYTES {
+    let row_bytes = usize::try_from(unsafe { bitmap.bytesPerRow() }).ok()?;
+    let planes = usize::try_from(unsafe { bitmap.numberOfPlanes() }).ok()?;
+    let decoded_bytes = row_bytes.checked_mul(height)?.checked_mul(planes)?;
+    if (width, height) != (expected_width, expected_height)
+        || decoded_bytes == 0
+        || decoded_bytes > MAX_DECODED_BYTES
+    {
         return None;
     }
     let png = unsafe {
         bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
     }?;
-    (png.len() <= MAX_PNG_BYTES).then(|| png.bytes().to_vec())
+    (png.len() <= MAX_IMAGE_BYTES).then(|| png.bytes().to_vec())
+}
+
+/// Read dimensions from every top-level TIFF image directory without decoding
+/// pixel data. Bound directory count, entry count, and the combined decoded size
+/// before asking AppKit to construct any bitmap representation.
+fn tiff_dimensions(bytes: &[u8]) -> io::Result<(usize, usize)> {
+    let little_endian = match bytes.get(0..2) {
+        Some(b"II") => true,
+        Some(b"MM") => false,
+        _ => return Err(invalid_tiff("invalid byte order")),
+    };
+    if tiff_u16(bytes, 2, little_endian) != Some(42) {
+        return Err(invalid_tiff("unsupported TIFF header"));
+    }
+
+    let mut ifd_offset = tiff_u32(bytes, 4, little_endian)
+        .and_then(|offset| usize::try_from(offset).ok())
+        .ok_or_else(|| invalid_tiff("invalid first image directory"))?;
+    let mut visited = Vec::new();
+    let mut first_dimensions = None;
+    let mut total_decoded_bytes = 0usize;
+
+    for _ in 0..MAX_TIFF_IFDS {
+        if ifd_offset == 0 || visited.contains(&ifd_offset) {
+            return Err(invalid_tiff("invalid image directory chain"));
+        }
+        visited.push(ifd_offset);
+
+        let entry_count = usize::from(
+            tiff_u16(bytes, ifd_offset, little_endian)
+                .ok_or_else(|| invalid_tiff("truncated image directory"))?,
+        );
+        if entry_count > MAX_TIFF_IFD_ENTRIES {
+            return Err(invalid_tiff("too many image directory entries"));
+        }
+        let entries_start = ifd_offset
+            .checked_add(2)
+            .ok_or_else(|| invalid_tiff("invalid image directory offset"))?;
+        let entries_bytes = entry_count
+            .checked_mul(12)
+            .ok_or_else(|| invalid_tiff("invalid image directory size"))?;
+        let entries_end = entries_start
+            .checked_add(entries_bytes)
+            .ok_or_else(|| invalid_tiff("invalid image directory size"))?;
+        let next_ifd = tiff_u32(bytes, entries_end, little_endian)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(|| invalid_tiff("truncated image directory"))?;
+
+        let mut width = None;
+        let mut height = None;
+        let mut sample_bytes = None;
+        let mut samples = None;
+        for index in 0..entry_count {
+            let entry = entries_start + index * 12;
+            let tag = tiff_u16(bytes, entry, little_endian)
+                .ok_or_else(|| invalid_tiff("truncated image directory entry"))?;
+            if !matches!(tag, 256 | 257 | 258 | 277) {
+                continue;
+            }
+            let field_type = tiff_u16(bytes, entry + 2, little_endian)
+                .ok_or_else(|| invalid_tiff("truncated image dimension"))?;
+            let count = tiff_u32(bytes, entry + 4, little_endian)
+                .ok_or_else(|| invalid_tiff("truncated image dimension"))?;
+            if tag == 258 {
+                // BitsPerSample, up to four SHORT values.
+                if sample_bytes.is_some() || field_type != 3 || !(1..=4).contains(&count) {
+                    return Err(invalid_tiff("unsupported TIFF sample layout"));
+                }
+                let offset = if count <= 2 {
+                    entry + 8
+                } else {
+                    tiff_u32(bytes, entry + 8, little_endian)
+                        .ok_or_else(|| invalid_tiff("missing sample offset"))?
+                        as usize
+                };
+                let mut max_bytes = 1;
+                for i in 0..count as usize {
+                    let bits = tiff_u16(bytes, offset + 2 * i, little_endian)
+                        .filter(|b| (1..=16).contains(b))
+                        .ok_or_else(|| invalid_tiff("unsupported TIFF sample depth"))?;
+                    max_bytes = max_bytes.max(usize::from(bits.div_ceil(8)));
+                }
+                sample_bytes = Some((count as usize, max_bytes));
+                continue;
+            }
+            if count != 1 {
+                return Err(invalid_tiff("unsupported image dimension field"));
+            }
+            let value = match field_type {
+                3 => tiff_u16(bytes, entry + 8, little_endian).map(u32::from),
+                4 => tiff_u32(bytes, entry + 8, little_endian),
+                _ => None,
+            }
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(|| invalid_tiff("unsupported image dimension field"))?;
+            if tag == 277 {
+                // SamplesPerPixel
+                if samples.is_some() || field_type != 3 || !(1..=4).contains(&value) {
+                    return Err(invalid_tiff("unsupported TIFF channel count"));
+                }
+                samples = Some(value);
+            } else if tag == 256 {
+                if width.is_some() {
+                    return Err(invalid_tiff("duplicate image width"));
+                }
+                width = Some(value);
+            } else {
+                if height.is_some() {
+                    return Err(invalid_tiff("duplicate image height"));
+                }
+                height = Some(value);
+            }
+        }
+
+        let dimensions = (
+            width.ok_or_else(|| invalid_tiff("missing image width"))?,
+            height.ok_or_else(|| invalid_tiff("missing image height"))?,
+        );
+        // AppKit may expand grayscale or RGB to four channels.
+        let (count, depth) = sample_bytes.unwrap_or((1, 1));
+        if count != samples.unwrap_or(1) {
+            return Err(invalid_tiff("inconsistent TIFF channel metadata"));
+        }
+        let decoded_bytes = dimensions
+            .0
+            .checked_mul(dimensions.1)
+            .and_then(|pixels| pixels.checked_mul(4 * depth))
+            .filter(|&size| size > 0 && size <= MAX_DECODED_BYTES)
+            .ok_or_else(|| invalid_tiff("image exceeds the decoded size limit"))?;
+        total_decoded_bytes = total_decoded_bytes
+            .checked_add(decoded_bytes)
+            .filter(|&size| size <= MAX_DECODED_BYTES)
+            .ok_or_else(|| invalid_tiff("TIFF exceeds the decoded size limit"))?;
+        first_dimensions.get_or_insert(dimensions);
+
+        if next_ifd == 0 {
+            return first_dimensions.ok_or_else(|| invalid_tiff("missing image directory"));
+        }
+        if visited.len() == MAX_TIFF_IFDS {
+            return Err(invalid_tiff("too many TIFF images"));
+        }
+        ifd_offset = next_ifd;
+    }
+    Err(invalid_tiff("too many TIFF images"))
+}
+
+fn tiff_u16(bytes: &[u8], offset: usize, little_endian: bool) -> Option<u16> {
+    let pair: [u8; 2] = bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
+    Some(if little_endian {
+        u16::from_le_bytes(pair)
+    } else {
+        u16::from_be_bytes(pair)
+    })
+}
+
+fn tiff_u32(bytes: &[u8], offset: usize, little_endian: bool) -> Option<u32> {
+    let word: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(if little_endian {
+        u32::from_le_bytes(word)
+    } else {
+        u32::from_be_bytes(word)
+    })
+}
+
+fn invalid_tiff(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]
@@ -149,6 +327,91 @@ mod tests {
             .unwrap();
         png.finish().unwrap();
         bytes
+    }
+
+    fn tiff_with_dimensions(width: u32, height: u32, little_endian: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+
+        if little_endian {
+            bytes.extend_from_slice(b"II");
+        } else {
+            bytes.extend_from_slice(b"MM");
+        }
+        push_tiff_u16(&mut bytes, 42, little_endian);
+        push_tiff_u32(&mut bytes, 8, little_endian);
+        push_tiff_u16(&mut bytes, 2, little_endian);
+        push_tiff_u16(&mut bytes, 256, little_endian);
+        push_tiff_u16(&mut bytes, 4, little_endian);
+        push_tiff_u32(&mut bytes, 1, little_endian);
+        push_tiff_u32(&mut bytes, width, little_endian);
+        push_tiff_u16(&mut bytes, 257, little_endian);
+        push_tiff_u16(&mut bytes, 4, little_endian);
+        push_tiff_u32(&mut bytes, 1, little_endian);
+        push_tiff_u32(&mut bytes, height, little_endian);
+        push_tiff_u32(&mut bytes, 0, little_endian);
+        bytes
+    }
+
+    fn push_tiff_u16(bytes: &mut Vec<u8>, value: u16, little_endian: bool) {
+        let encoded = if little_endian {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        };
+        bytes.extend_from_slice(&encoded);
+    }
+
+    fn push_tiff_u32(bytes: &mut Vec<u8>, value: u32, little_endian: bool) {
+        let encoded = if little_endian {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        };
+        bytes.extend_from_slice(&encoded);
+    }
+
+    #[test]
+    fn tiff_preflight_reads_both_byte_orders_and_rejects_oversized_pixels() {
+        assert_eq!(
+            tiff_dimensions(&tiff_with_dimensions(640, 480, true)).unwrap(),
+            (640, 480)
+        );
+        assert_eq!(
+            tiff_dimensions(&tiff_with_dimensions(640, 480, false)).unwrap(),
+            (640, 480)
+        );
+        assert!(tiff_dimensions(&tiff_with_dimensions(20_000_000, 1, true)).is_err());
+    }
+
+    #[test]
+    fn tiff_preflight_accounts_for_high_depth_and_rejects_duplicate_tags() {
+        let mut bytes = tiff_with_dimensions(4000, 3000, true);
+        bytes[8..10].copy_from_slice(&3u16.to_le_bytes());
+        bytes.splice(34..34, [2, 1, 3, 0, 1, 0, 0, 0, 8, 0, 0, 0]);
+        assert_eq!(tiff_dimensions(&bytes).unwrap(), (4000, 3000));
+        bytes[42] = 16;
+        assert!(tiff_dimensions(&bytes).is_err());
+        bytes[42] = 32;
+        assert!(tiff_dimensions(&bytes).is_err());
+        bytes[42] = 8;
+        bytes[34] = 0;
+        assert!(tiff_dimensions(&bytes).is_err());
+        let mut cyclic = tiff_with_dimensions(1, 1, true);
+        cyclic[34..38].copy_from_slice(&8u32.to_le_bytes());
+        assert!(tiff_dimensions(&cyclic).is_err());
+    }
+
+    #[test]
+    fn tiff_preflight_rejects_truncated_and_excessive_directory_chains() {
+        let mut truncated = tiff_with_dimensions(2, 1, true);
+        truncated.pop();
+        assert!(tiff_dimensions(&truncated).is_err());
+
+        let mut chained = tiff_with_dimensions(2, 1, true);
+        let next_ifd = chained.len() as u32;
+        chained[34..38].copy_from_slice(&next_ifd.to_le_bytes());
+        chained.extend_from_slice(&tiff_with_dimensions(20_000_000, 1, true)[8..]);
+        assert!(tiff_dimensions(&chained).is_err());
     }
 
     #[test]
