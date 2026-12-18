@@ -17,6 +17,8 @@ shipped.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-18
+
 ### Added
 
 - On macOS, terminal Paste sends an image-only clipboard as a quoted PNG file path. Paste still prefers text when both are available.
