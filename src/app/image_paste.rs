@@ -20,13 +20,24 @@ const MAX_TIFF_IFDS: usize = 64;
 const MAX_TIFF_IFD_ENTRIES: usize = 4096;
 
 /// Keep pasted attachment paths readable while this terminal instance runs.
-/// The directory and every image inside are removed when the app drops it.
+/// The directory and every image inside are removed by [`PastedImages::clear`]
+/// (called from `exiting()`, because a ⌘Q `terminate:` ends the process
+/// without dropping `App`) or, as a fallback, when the store is dropped.
 #[derive(Default)]
 pub(super) struct PastedImages {
     directory: Option<TempDir>,
 }
 
 impl PastedImages {
+    /// Remove the private directory and every pasted image inside it. Safe to
+    /// call repeatedly; a later paste lazily creates a fresh directory.
+    pub(super) fn clear(&mut self) -> io::Result<()> {
+        match self.directory.take() {
+            Some(directory) => directory.close(),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn input(
         &mut self,
         text: Result<String, arboard::Error>,
@@ -469,6 +480,39 @@ mod tests {
                 .is_err()
         );
         assert!(store.directory.is_none());
+    }
+
+    #[test]
+    fn clear_removes_pasted_images_without_dropping_the_store() {
+        // ⌘Q runs `exiting()` but never drops `App`, so cleanup must not rely
+        // on `Drop`: the store stays alive across `clear()` here.
+        let mut store = PastedImages::default();
+        store.clear().unwrap();
+        let fixture = synthetic_png();
+        store
+            .input(Err(arboard::Error::ContentNotAvailable), || {
+                Ok(Some(fixture.clone()))
+            })
+            .unwrap()
+            .unwrap();
+        let parent = store.directory.as_ref().unwrap().path().to_owned();
+        assert!(parent.exists());
+        store.clear().unwrap();
+        assert!(!parent.exists(), "clear must remove the image directory");
+        assert!(store.directory.is_none());
+        store.clear().unwrap();
+
+        // A paste after clearing still works, in a fresh private directory.
+        store
+            .input(Err(arboard::Error::ContentNotAvailable), || {
+                Ok(Some(fixture.clone()))
+            })
+            .unwrap()
+            .unwrap();
+        let fresh = store.directory.as_ref().unwrap().path().to_owned();
+        assert!(fresh.exists());
+        store.clear().unwrap();
+        assert!(!fresh.exists());
     }
 
     #[test]
