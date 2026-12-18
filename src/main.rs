@@ -44,7 +44,7 @@ fn main() -> anyhow::Result<()> {
         Ok(Some(settings)) => settings,
         Ok(None) => return Ok(()), // --help / --version printed and exited cleanly
         Err(e) => {
-            eprintln!("glassy: {e}");
+            config::report_startup_error(&e);
             std::process::exit(2);
         }
     };
