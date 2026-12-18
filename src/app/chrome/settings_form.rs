@@ -407,6 +407,11 @@ impl App {
                 2 => crate::app::CommandBlocksMode::Cards,
                 _ => crate::app::CommandBlocksMode::Badges,
             };
+            if self.config.command_blocks == crate::app::CommandBlocksMode::Off
+                && self.fold_state.any()
+            {
+                self.fold_state = command_blocks::FoldState::default();
+            }
             self.settings_saved = false;
             changed = true;
         }

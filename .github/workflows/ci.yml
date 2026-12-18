@@ -1,8 +1,7 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
+  # Main pushes run this matrix once through release.yml, including existing versions.
   pull_request:
     branches: [main]
   # Called by release.yml as the pre-publish gate.
@@ -20,9 +19,41 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+    steps:
+      - name: Inspect the PR merge and its first parent
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Identify documentation-only PRs
+        if: github.event_name == 'pull_request'
+        id: scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A missing parent, a failed diff or an empty diff must never skip CI.
+          git rev-parse --verify 'HEAD^2' >/dev/null || exit 0
+          paths="$RUNNER_TEMP/glassy-changes"
+          git diff --no-renames --name-only -z HEAD^1 HEAD > "$paths" || exit 0
+          [[ -s "$paths" ]] || exit 0
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              README.md|CHANGELOG.md|CONTRIBUTING.md|ROADMAP.md|docs/*.md|docs/screenshots/*.png|docs/screenshots/*.gif|landing/*.html|landing/*.png|landing/*.gif) ;;
+              *) exit 0 ;;
+            esac
+          done < "$paths"
+          echo 'docs_only=true' >> "$GITHUB_OUTPUT"
+
   build:
+    needs: changes
     name: build / lint / test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Preserve both check names without starting a macOS runner for prose.
+    runs-on: ${{ needs.changes.outputs.docs_only == 'true' && 'ubuntu-latest' || matrix.os }}
     strategy:
       # Run every OS to completion so a failure on one doesn't mask the others
       # (we need the macOS build result independently of Linux).
@@ -30,11 +61,15 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
+      - name: Documentation-only PR
+        if: needs.changes.outputs.docs_only == 'true'
+        run: echo 'No source, build or workflow changes.'
       - name: Checkout
+        if: needs.changes.outputs.docs_only != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       - name: Install system dependencies (Linux)
-        if: runner.os == 'Linux'
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -47,26 +82,32 @@ jobs:
             pkg-config
 
       - name: Install system dependencies (macOS)
-        if: runner.os == 'macOS'
+        if: needs.changes.outputs.docs_only != 'true' && runner.os == 'macOS'
         run: |
           brew install pkg-config vulkan-headers
 
       - name: Install Rust toolchain
+        if: needs.changes.outputs.docs_only != 'true'
         uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d  # stable
         with:
           components: rustfmt, clippy
 
       - name: Cache cargo artifacts
+        if: needs.changes.outputs.docs_only != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
 
       - name: Check formatting
+        if: needs.changes.outputs.docs_only != 'true'
         run: cargo fmt --all --check
 
       - name: Clippy
+        if: needs.changes.outputs.docs_only != 'true'
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Build
+        if: needs.changes.outputs.docs_only != 'true'
         run: cargo build --verbose
 
       - name: Test
+        if: needs.changes.outputs.docs_only != 'true'
         run: cargo test --verbose

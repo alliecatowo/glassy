@@ -34,6 +34,27 @@ pub(crate) fn compose_window_title(
     out
 }
 
+/// Pick the primary label for the OS window title. Title precedence: a
+/// renamed/custom title, else the focused pane's OSC title, else the derived
+/// process name (vim/cargo/zsh…), else `Glassy`. Blank (whitespace-only)
+/// custom/OSC titles are skipped. `process` is only evaluated when both titles
+/// are blank. Pure so the precedence is unit-testable without an `App`.
+pub(crate) fn window_title_primary(
+    custom: Option<&str>,
+    osc: &str,
+    process: impl FnOnce() -> Option<String>,
+) -> String {
+    custom
+        .filter(|t| !t.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let t = osc.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        })
+        .or_else(process)
+        .unwrap_or_else(|| "Glassy".to_string())
+}
+
 /// Shorten a working-directory path for display in the window title: collapse a
 /// leading `$HOME` to `~` and keep only the last two path components when the
 /// path is deep, so the title stays readable. Pure-ish (reads `$HOME` once).
@@ -522,18 +543,11 @@ impl App {
     /// [`update_window_title`] so it is pure and unit-testable via
     /// [`compose_window_title`].
     pub(crate) fn composed_window_title(&self) -> String {
-        // Title precedence: a renamed/custom title, else the OSC title, else the
-        // derived process name (vim/cargo/zsh…).
-        let primary = self
-            .active_custom_title
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                let t = self.active_title.trim();
-                (!t.is_empty()).then(|| t.to_string())
-            })
-            .or_else(|| self.active_process_name())
-            .unwrap_or_else(|| "Glassy".to_string());
+        let primary = window_title_primary(
+            self.active_custom_title.as_deref(),
+            &self.active_title,
+            || self.active_process_name(),
+        );
         let cwd = if self.config.title_show_cwd {
             self.pty
                 .as_ref()
