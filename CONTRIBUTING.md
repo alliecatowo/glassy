@@ -93,3 +93,7 @@ coordinating before you dig in.
 
 By contributing, you agree that your contributions are licensed under the
 project's [MIT License](LICENSE).
+
+## Code of conduct and security
+
+Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md). Please do not file security problems as public issues; report them privately as described in [SECURITY.md](SECURITY.md).

@@ -8,6 +8,7 @@
 
 [![CI](https://github.com/alliecatowo/glassy/actions/workflows/ci.yml/badge.svg)](https://github.com/alliecatowo/glassy/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/alliecatowo/glassy?label=release&color=success)](https://github.com/alliecatowo/glassy/releases)
+[![Release](https://github.com/alliecatowo/glassy/actions/workflows/release.yml/badge.svg)](https://github.com/alliecatowo/glassy/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 [![Made with Rust](https://img.shields.io/badge/made%20with-Rust-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Homebrew tap](https://img.shields.io/badge/homebrew-tap-fbb040?logo=homebrew&logoColor=white)](https://github.com/alliecatowo/homebrew-tap)
@@ -547,6 +548,10 @@ src/
 Rough numbers (binary size, idle RSS, idle CPU, startup) and methodology live in [docs/benchmarks.md](docs/benchmarks.md). They are single-machine measurements taken by hand on one developer box, not a CI benchmark suite, so treat them as indicative.
 
 ---
+
+## Contributing
+
+Bug reports, docs and focused PRs are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md). Please report security issues privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
