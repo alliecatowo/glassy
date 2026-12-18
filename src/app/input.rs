@@ -354,35 +354,20 @@ impl App {
 
     /// Paste the OS clipboard contents into the child, honoring bracketed paste.
     pub(crate) fn paste_clipboard(&mut self) {
-        let text = self.clipboard().and_then(|cb| match cb.get_text() {
-            Ok(t) => Some(t),
-            Err(e) => {
-                log::debug!("clipboard paste failed: {e}");
-                None
-            }
-        });
-        if let Some(text) = text {
+        if let Some(text) = self.clipboard_text() {
             self.paste_text(&text);
         }
     }
 
-    /// Paste `text` into the focused pane, or into every pane of a split tab
-    /// while broadcasting. Each pane's own bracketed-paste mode is honored.
     fn paste_text(&self, text: &str) {
-        let Some(pty) = self.pty.as_ref() else {
-            return;
-        };
-        pty.term.lock().scroll_display(Scroll::Bottom);
-        // Only the focused pane is scrolled to the bottom (same as before).
-        let others =
-            select_paste_targets(self.broadcast_input, self.panes.as_ref().map(|g| &g.others));
-        fan_out_paste(
-            pty,
-            &others,
-            text,
-            |p| p.term.lock().mode().contains(TermMode::BRACKETED_PASTE),
-            |p, t, b| p.paste(t, b),
-        );
+        if let Some(pty) = self.pty.as_ref() {
+            paste_to_panes(
+                pty,
+                self.panes.as_ref().map(|g| &g.others),
+                self.broadcast_input,
+                text,
+            );
+        }
     }
 
     /// Copy the current selection to the X11/Wayland PRIMARY selection (Linux
@@ -420,20 +405,12 @@ impl App {
         // Try PRIMARY first via arboard's GetExtLinux trait.
         use arboard::{GetExtLinux, LinuxClipboardKind};
         let primary_text: Option<String> = if let Some(cb) = self.clipboard() {
-            cb.get()
-                .clipboard(LinuxClipboardKind::Primary)
-                .text()
-                .ok()
-                .filter(|t| !t.is_empty())
+            cb.get().clipboard(LinuxClipboardKind::Primary).text().ok()
         } else {
             None
         };
-        if let Some(text) = primary_text {
-            // Paste PRIMARY text, honoring broadcast like Ctrl-V does.
+        if let Some(text) = preferred_paste(primary_text, || self.clipboard_text()) {
             self.paste_text(&text);
-        } else {
-            // PRIMARY unavailable: fall back to standard clipboard.
-            self.paste_clipboard();
         }
     }
 
@@ -678,6 +655,37 @@ pub fn selection_to_html(text: &str) -> String {
     format!("<pre style=\"font-family:monospace;white-space:pre\">{body}</pre>")
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn preferred_paste(
+    primary: Option<String>,
+    fallback: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    primary.filter(|text| !text.is_empty()).or_else(fallback)
+}
+
+fn paste_to_panes(
+    focused: &Pty,
+    others: Option<&HashMap<usize, Pty>>,
+    broadcast: bool,
+    text: &str,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let others = select_paste_targets(broadcast, others);
+    fan_out_paste(
+        focused,
+        &others,
+        text,
+        |p| {
+            let mut term = p.term.lock();
+            term.scroll_display(Scroll::Bottom);
+            term.mode().contains(TermMode::BRACKETED_PASTE)
+        },
+        |p, t, b| p.paste(t, b),
+    );
+}
+
 /// Parked panes that should also receive a paste: all of them when
 /// broadcasting in a split tab, none otherwise (or when there is no split).
 fn select_paste_targets<T>(
@@ -710,6 +718,90 @@ fn fan_out_paste<T>(
 mod tests {
     use super::{fan_out_paste, select_paste_targets, selection_to_html};
     use std::collections::HashMap;
+
+    #[cfg(unix)]
+    #[test]
+    fn primary_and_fallback_paste_reach_real_ptys_exactly_once() {
+        use crate::pty::{EventProxy, Pty, UserEvent};
+        use alacritty_terminal::{tty::Shell, vte::ansi::CursorShape};
+        use std::sync::mpsc::{self, Receiver};
+        use std::time::{Duration, Instant};
+
+        fn title(rx: &Receiver<UserEvent>) -> String {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("PTY response")
+                {
+                    UserEvent::Title(_, value) => return value,
+                    UserEvent::ChildExit(_) => panic!("fixture stopped before reporting input"),
+                    _ => {}
+                }
+            }
+        }
+
+        fn pane(id: usize, mode: &str) -> (Pty, Receiver<UserEvent>) {
+            // Each newline is a barrier. Report the exact bytes preceding it as
+            // hex, including an empty line for a pane that received no paste.
+            let script = r#"
+                stty raw -echo || exit 1
+                printf '\033[?2004%s\033]2;ready\007' "$1"
+                while IFS= read -r line; do
+                    hex=$(printf '%s' "$line" | od -An -tx1 | tr -d '[:space:]')
+                    printf '\033]2;bytes:%s\007' "$hex"
+                done
+            "#;
+            let shell = Shell::new(
+                "/bin/sh".into(),
+                vec!["-c".into(), script.into(), "fixture".into(), mode.into()],
+            );
+            let (tx, rx) = mpsc::channel();
+            let pty = Pty::spawn_with_proxy(
+                EventProxy::from_sender(tx, id),
+                80,
+                24,
+                10,
+                20,
+                Some(shell),
+                Some(std::env::temp_dir()),
+                100,
+                "",
+                CursorShape::Block,
+                false,
+                HashMap::from([
+                    ("HOME".into(), "/nonexistent".into()),
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                ]),
+            )
+            .unwrap();
+            assert_eq!(title(&rx), "ready");
+            (pty, rx)
+        }
+
+        let (focused, active) = pane(1, "h");
+        let (other, parked) = pane(2, "l");
+        let panes = HashMap::from([(2, other)]);
+        for broadcast in [false, true] {
+            for (primary, expected) in [(Some("P"), "50"), (Some(""), "43"), (None, "43")] {
+                let text = super::preferred_paste(primary.map(str::to_owned), || Some("C".into()))
+                    .unwrap();
+                super::paste_to_panes(&focused, Some(&panes), broadcast, &text);
+                focused.write(vec![b'\n']);
+                panes[&2].write(vec![b'\n']);
+                assert_eq!(
+                    title(&active),
+                    format!("bytes:1b5b3230307e{expected}1b5b3230317e")
+                );
+                assert_eq!(
+                    title(&parked),
+                    format!("bytes:{}", if broadcast { expected } else { "" })
+                );
+            }
+        }
+        focused.shutdown();
+        panes[&2].shutdown();
+    }
 
     #[test]
     fn paste_targets_follow_broadcast_and_split_state() {

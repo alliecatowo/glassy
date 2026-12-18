@@ -25,6 +25,8 @@ shipped.
 
 ### Fixed
 
+- Linux middle-click paste now follows broadcast mode for both PRIMARY and clipboard fallback. Each receiving pane uses its own bracketed-paste setting and returns to the bottom of its scrollback (#81).
+
 - **macOS UTF-8 locale and `glassy-256color` terminfo detection.** Finder/launchd `.app` launches now fall back to a UTF-8 locale when `LANG`/`LC_CTYPE`/`LC_ALL` are unset, `terminfo_available` checks macOS/BSD hex subdirectories (e.g. `67/glassy-256color`), `TERMINFO_DIRS`, and Homebrew prefixes, and `Pty::spawn` no longer mutates process-global `environ` or races macOS `openpty()`/`ptsname()` across threads.
 - **Child exit detection when background jobs hold the slave PTY.** The PTY loop now registers `alacritty_terminal`'s `SIGCHLD` pipe (`EventedReadWrite`/`EventedPty`), drains remaining output, and closes cleanly even if a background child keeps the slave tty open.
 - **Synchronized output (`?2026h`/`?2026l`) flush and damage batching.** The PTY loop now flushes `vte`'s internal sync buffer via `stop_sync()` on timeout, combined DECSET close, and child exit, and batches terminal damage via `Pty::sync_active` so mid-bracket renders do not drop rows. Command-block chrome is suppressed on the alternate screen and alt-screen transitions force a full rebuild (Issue #20).
