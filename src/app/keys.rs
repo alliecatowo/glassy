@@ -81,6 +81,32 @@ fn named_key_to_str(key: &NamedKey) -> Option<&'static str> {
     })
 }
 
+/// Where an app-level Paste action goes. Mirrors the keyboard ownership order
+/// in [`App::handle_keyboard_parts`]: palette, find bar, hints, tab rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PasteTarget {
+    Palette,
+    Search,
+    /// Hints mode has no text field: swallow the paste.
+    Consume,
+    Rename,
+    Child,
+}
+
+pub(super) fn paste_target(palette: bool, search: bool, hints: bool, rename: bool) -> PasteTarget {
+    if palette {
+        PasteTarget::Palette
+    } else if search {
+        PasteTarget::Search
+    } else if hints {
+        PasteTarget::Consume
+    } else if rename {
+        PasteTarget::Rename
+    } else {
+        PasteTarget::Child
+    }
+}
+
 impl App {
     /// Handle a `WindowEvent::KeyboardInput` event. Returns early (without
     /// marking dirty) when the event is fully consumed internally; callers
@@ -511,7 +537,19 @@ impl App {
                 self.mark_dirty(event_loop);
             }
             Paste => {
-                self.paste_clipboard();
+                // The macOS Edit > Paste item (and its ⌘V key equivalent) reaches
+                // here directly, bypassing the keyboard overlay routing above, so
+                // an open overlay must still own the paste rather than the child.
+                match paste_target(
+                    self.palette.is_some(),
+                    self.search.is_some(),
+                    self.hints_open(),
+                    self.is_renaming_tab(),
+                ) {
+                    PasteTarget::Child => self.paste_clipboard(),
+                    PasteTarget::Consume => {}
+                    target => self.paste_into_overlay(target),
+                }
                 self.mark_dirty(event_loop);
             }
             SelectAll => {
@@ -599,6 +637,41 @@ impl App {
             SaveScrollback => self.save_scrollback_to_file(event_loop),
             CycleLayout => self.cycle_layout(event_loop),
         }
+    }
+
+    /// Insert clipboard TEXT into the open palette / find / rename field, exactly
+    /// as that field's own Ctrl+V path does. Never reads a clipboard image.
+    fn paste_into_overlay(&mut self, target: PasteTarget) {
+        let Some(text) = self.clipboard_text() else {
+            return;
+        };
+        let paste = |edit: &mut gui::TextEdit| {
+            gui::apply_text_action(edit, gui::TextInputAction::Paste, Some(text.as_str())).changed
+        };
+        match target {
+            PasteTarget::Palette => {
+                if let Some(p) = self.palette.as_mut()
+                    && paste(&mut p.edit)
+                {
+                    p.sel = 0;
+                    self.refilter_palette();
+                }
+            }
+            PasteTarget::Search => {
+                if let Some(st) = self.search.as_mut()
+                    && paste(&mut st.edit)
+                {
+                    self.recompute_search();
+                }
+            }
+            PasteTarget::Rename => {
+                if let Some((_, edit)) = self.tab_rename.as_mut() {
+                    paste(edit);
+                }
+            }
+            PasteTarget::Consume | PasteTarget::Child => return,
+        }
+        self.force_full_redraw = true;
     }
 
     /// Scroll the viewport to the previous (`dir < 0`) or next (`dir > 0`) OSC 133
