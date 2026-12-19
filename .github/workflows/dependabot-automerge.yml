@@ -1,44 +1,148 @@
 name: Dependabot auto-merge
 
-# Standard pattern from GitHub's docs ("Automating Dependabot with GitHub Actions").
-# Patch and minor updates are approved and set to auto-merge; GitHub then merges
-# them only once the branch's REQUIRED status checks pass (see the `require-ci`
-# ruleset), so a PR that breaks CI never lands. Major updates are labelled and
-# left for a human. pull_request_target is safe here: this job never checks out
-# or runs code from the PR, it only reads Dependabot's metadata.
+# Merges patch and minor Dependabot updates once CI passes AND a human with write
+# access has approved the exact head commit. Major updates are only labelled.
+#
+# Repository policy blocks pull_request_target. A schedule runs this file from the
+# default branch with a write token, and nothing checks out, builds or downloads
+# anything from a PR: every decision is made from the GitHub API. Approval comes
+# after CI, so polling is what picks it up.
+#
+# This job never approves. The `standard-review` ruleset lets github-actions[bot]
+# bypass it, so GitHub would not enforce the review on this token's behalf: the
+# approval check below is the gate and must not be removed. Merging is immediate
+# and pinned to the evaluated SHA (never `--auto`, which stays armed for later
+# revisions).
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: "17 * * * *"
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
+
+concurrency:
+  group: dependabot-automerge
+  cancel-in-progress: false
 
 jobs:
   dependabot:
     runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    permissions:
+      checks: read
+      contents: write # merge
+      pull-requests: write # label major updates, merge
     steps:
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98  # v3
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Approve and enable auto-merge (patch and minor)
-        if: steps.metadata.outputs.update-type == 'version-update:semver-patch' || steps.metadata.outputs.update-type == 'version-update:semver-minor'
-        run: |
-          gh pr review --approve "$PR_URL" || echo "approval not possible, relying on required checks only"
-          gh pr merge --auto --squash "$PR_URL"
+      - name: Evaluate Dependabot PRs
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Label major updates for manual review
-        if: steps.metadata.outputs.update-type == 'version-update:semver-major'
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch || 'main' }}
         run: |
-          gh label create major-update --color D93F0B --description "Major version bump, needs a human" 2>/dev/null || true
-          gh pr edit "$PR_URL" --add-label major-update
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          set -euo pipefail
+
+          # dependabot[bot] and the GitHub Actions app, by immutable ID.
+          DEPENDABOT_ID=49699333
+          ACTIONS_APP_ID=15368
+
+          skip() {
+            echo "PR #$number: not merging: $1"
+            exit 0
+          }
+
+          # True while the PR is still an open, same-repository Dependabot PR
+          # against the default branch.
+          trusted_pr() {
+            jq -e --arg repo "$REPO" --arg base "$BASE" --argjson bot "$DEPENDABOT_ID" '
+              .state == "open" and .draft == false
+              and .user.id == $bot and .user.type == "Bot"
+              and .base.ref == $base and .base.repo.full_name == $repo
+              and .head.repo.full_name == $repo
+              and (.head.ref | startswith("dependabot/"))' >/dev/null <<<"$1"
+          }
+
+          evaluate() {
+            local pr sha commits metadata total eligible files reviews approvers login permission
+            local contexts context checks decision current
+
+            pr=$(gh api "repos/$REPO/pulls/$number")
+            trusted_pr "$pr" || skip "author, origin, base or state is not eligible"
+            sha=$(jq -r .head.sha <<<"$pr")
+
+            # Exactly one commit, written and signed through GitHub for Dependabot.
+            # Its message carries the update metadata, so anything else is refused.
+            commits=$(gh api "repos/$REPO/pulls/$number/commits")
+            jq -e --arg sha "$sha" --argjson bot "$DEPENDABOT_ID" '
+              length == 1 and (.[0] |
+                .sha == $sha and .author.id == $bot and .committer.login == "web-flow"
+                and .commit.verification.verified == true)' >/dev/null <<<"$commits" \
+              || skip "head is not a single verified Dependabot commit"
+
+            # The last `---` ... `...` block of the commit message.
+            metadata=$(jq -r '.[0].commit.message' <<<"$commits" |
+              awk '/^---$/ {inside=1; block=""; next} /^\.\.\.$/ {inside=0; last=block} inside {block = block $0 "\n"} END {printf "%s", last}')
+            if grep -qx '  update-type: version-update:semver-major' <<<"$metadata"; then
+              gh api "repos/$REPO/issues/$number/labels" -f 'labels[]=major-update' >/dev/null
+              skip "major update, labelled for a human"
+            fi
+            total=$(grep -c '^- dependency-name: ' <<<"$metadata" || true)
+            eligible=$(grep -cxE '  update-type: version-update:semver-(patch|minor)' <<<"$metadata" || true)
+            [[ "$total" -gt 0 && "$total" == "$eligible" ]] || skip "not provably a patch or minor update"
+
+            # GITHUB_TOKEN cannot merge workflow changes; leave all of .github to a human.
+            files=$(gh api --paginate --slurp "repos/$REPO/pulls/$number/files?per_page=100")
+            jq -e 'add | length > 0 and all(.[]; (.filename | startswith(".github/")) | not)' >/dev/null <<<"$files" \
+              || skip "changes .github/, merge it by hand"
+
+            # Every check the default branch requires, on this exact SHA. Only
+            # GitHub Actions runs count; a check from elsewhere blocks the merge.
+            contexts=$(gh api "repos/$REPO/rules/branches/$BASE" \
+              --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context')
+            [[ -n "$contexts" ]] || skip "no required status checks are configured"
+            checks=$(gh api --paginate --slurp "repos/$REPO/commits/$sha/check-runs?per_page=100&app_id=$ACTIONS_APP_ID")
+            while IFS= read -r context; do
+              jq -e --arg name "$context" '
+                [.[].check_runs[] | select(.name == $name)]
+                | length > 0 and all(.[]; .status == "completed" and .conclusion == "success")' >/dev/null <<<"$checks" \
+                || skip "required check has not succeeded: $context"
+            done <<<"$contexts"
+
+            # A person with write access approved this SHA, and nobody's latest
+            # verdict asks for changes. Bot approvals do not count.
+            reviews=$(gh api --paginate --slurp "repos/$REPO/pulls/$number/reviews?per_page=100" |
+              jq 'add | map(select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))
+                | group_by(.user.id) | map(last)')
+            jq -e 'all(.[]; .state != "CHANGES_REQUESTED")' >/dev/null <<<"$reviews" || skip "changes were requested"
+            approvers=$(jq -r --arg sha "$sha" \
+              '.[] | select(.state == "APPROVED" and .user.type == "User" and .commit_id == $sha) | .user.login' <<<"$reviews")
+            permission=none
+            for login in $approvers; do
+              permission=$(gh api "repos/$REPO/collaborators/$login/permission" --jq .permission) || permission=none
+              [[ "$permission" == admin || "$permission" == write ]] && break
+            done
+            [[ "$permission" == admin || "$permission" == write ]] || skip "waiting for a human approval of $sha"
+
+            # GitHub's own view of the required reviews must agree.
+            decision=$(gh pr view "$number" --repo "$REPO" --json reviewDecision --jq .reviewDecision)
+            [[ "$decision" == APPROVED ]] || skip "review decision is '${decision:-none}'"
+
+            # The base or state may have moved while we looked. The merge call
+            # itself rejects any head other than $sha.
+            current=$(gh api "repos/$REPO/pulls/$number")
+            trusted_pr "$current" || skip "PR changed during evaluation"
+            [[ "$(jq -r .mergeable <<<"$current")" == true ]] || skip "not (yet) known to be mergeable"
+            gh api --method PUT "repos/$REPO/pulls/$number/merge" -f sha="$sha" -f merge_method=squash >/dev/null
+            echo "PR #$number: merged $sha"
+          }
+
+          numbers=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+            --jq ".[] | select(.user.id == $DEPENDABOT_ID) | .number")
+
+          failed=0
+          for number in $numbers; do
+            # Not `evaluate || ...`: that would switch off errexit inside it.
+            set +e
+            (set -e; evaluate)
+            status=$?
+            set -e
+            [[ "$status" == 0 ]] || failed=1
+          done
+          exit "$failed"
