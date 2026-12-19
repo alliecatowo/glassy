@@ -17,6 +17,10 @@ shipped.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Command-block Cards contrast and folding.** Card and fold-bar colors are derived from the theme, folded output is concealed, exit badges meet WCAG AA contrast, and selecting a folded block from the gutter unfolds it.
+
 ## [0.7.0] - 2026-12-18
 
 ### Added
