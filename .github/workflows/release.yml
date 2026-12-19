@@ -608,7 +608,9 @@ jobs:
             echo "| Debian/Ubuntu | \`glassy_${VERSION}_amd64.deb\` |"
             echo "| Fedora/RHEL/openSUSE | \`glassy-${VERSION}-*.rpm\` |"
             echo "| Linux x86_64 (binary) | \`glassy-x86_64-linux\` |"
-            echo "| Linux aarch64 (binary) | \`glassy-aarch64-linux\` _(if green)_ |"
+            if [[ -f release/glassy-aarch64-linux ]]; then
+              echo "| Linux aarch64 (binary) | \`glassy-aarch64-linux\` |"
+            fi
             echo "| macOS Apple Silicon (.dmg) | \`glassy-${VERSION}-macos-aarch64.dmg\` |"
             echo "| macOS Apple Silicon (bare binary) | \`glassy-aarch64-macos\` |"
             echo "| macOS Intel (.dmg) | \`glassy-${VERSION}-macos-x86_64.dmg\` |"
