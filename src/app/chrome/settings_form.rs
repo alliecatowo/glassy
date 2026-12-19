@@ -585,8 +585,8 @@ impl App {
             self.copy_config_path();
             changed = true;
         }
-        if ev.open_path {
-            self.open_config_path();
+        if ev.open_path && self.open_config_path() {
+            changed = true;
         }
         if ev.save {
             self.save_settings();

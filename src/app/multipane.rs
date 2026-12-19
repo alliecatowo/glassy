@@ -292,6 +292,7 @@ impl App {
         let tab_left_inset = self.chrome_left_inset();
         let tab_win_controls = self.show_window_controls();
         let tab_strip_visible = self.tab_bar_visible();
+        let tab_strip_h = self.effective_tab_bar_h();
         let new_tab_key = Self::tab_bar_key(
             &tab_snapshot,
             tab_focused,
@@ -718,6 +719,19 @@ impl App {
                 *sel,
                 mouse_px_f,
             );
+        }
+
+        // In-app toast notifications: mirror single-pane `render.rs` so link/action
+        // feedback toasts also paint and expire while the active tab is split.
+        {
+            let still_alive =
+                crate::app::toast::paint_toasts(renderer, &mut self.toasts, tab_strip_h);
+            if still_alive {
+                self.dirty = true;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
         }
 
         // This frame consumed the forced-full-redraw request (every pane was

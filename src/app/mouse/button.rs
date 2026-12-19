@@ -381,7 +381,11 @@ impl App {
                 .cell_hyperlink(c, r)
                 .or_else(|| self.plain_link_at(c, r));
             if let Some(uri) = uri {
-                Self::open_url(&uri);
+                if let Err(err) = Self::open_url(&uri) {
+                    self.push_toast(err.toast_message());
+                    self.mark_dirty(event_loop);
+                }
+                self.held_button = None;
                 return;
             }
         }

@@ -388,10 +388,10 @@ impl App {
     /// identical no matter how a target is activated.
     fn perform_hint_action(&mut self, action: HintAction) {
         match action {
-            HintAction::OpenUrl(uri) => {
-                Self::open_url(&uri);
-                self.push_toast(format!("Opened {}", truncate_for_toast(&uri)));
-            }
+            HintAction::OpenUrl(uri) => match Self::open_url(&uri) {
+                Ok(()) => self.push_toast(format!("Opened {}", truncate_for_toast(&uri))),
+                Err(err) => self.push_toast(err.toast_message()),
+            },
             HintAction::Copy(text) => {
                 if let Some(cb) = self.clipboard()
                     && let Err(e) = cb.set_text(text.clone())

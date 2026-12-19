@@ -766,8 +766,9 @@ impl App {
 
     /// Open the config file in the user's editor / file handler (settings ↗).
     /// `open_url` only launches http(s)/file URLs, so wrap the absolute path in a
-    /// `file://` URI (after best-effort tilde expansion).
-    pub(crate) fn open_config_path(&mut self) {
+    /// `file://` URI (after best-effort tilde expansion). Returns `true` if a
+    /// failure toast was pushed (so the caller knows to schedule a redraw).
+    pub(crate) fn open_config_path(&mut self) -> bool {
         let path = crate::config::path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(config_display_path);
@@ -776,16 +777,20 @@ impl App {
         } else if let Some(rest) = path.strip_prefix("~/") {
             match std::env::var("HOME") {
                 Ok(home) => format!("{home}/{rest}"),
-                Err(_) => return,
+                Err(_) => return false,
             }
         } else {
-            return;
+            return false;
         };
         // Percent-encode the path so a $HOME (or config dir) containing spaces or
         // other reserved chars produces a valid file:// URI rather than a truncated
         // / misinterpreted one. '/' is preserved as the path separator.
         let uri = format!("file://{}", percent_encode_path(&abs));
-        Self::open_url(&uri);
+        if let Err(err) = Self::open_url(&uri) {
+            self.push_toast(err.toast_message());
+            return true;
+        }
+        false
     }
 
     /// Current cursor style as a segmented-control index: 0=Block, 1=Beam, 2=Underline.

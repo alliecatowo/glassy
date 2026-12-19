@@ -70,10 +70,17 @@ pub struct Toast {
 }
 
 impl Toast {
-    /// Create a new toast starting in `FadeIn`.
+    /// Create a new toast starting in `FadeIn`. Control characters are sanitized
+    /// so single-line toast cards never emit raw newlines or terminal controls.
     pub fn new(message: impl Into<String>) -> Self {
+        let raw = message.into();
+        let message = if raw.chars().any(char::is_control) {
+            sanitize_toast_text(&raw)
+        } else {
+            raw
+        };
         Toast {
-            message: message.into(),
+            message,
             created: Instant::now(),
             phase: Phase::FadeIn,
         }
@@ -142,6 +149,50 @@ pub(crate) fn push(toasts: &mut Vec<Toast>, message: impl Into<String>) {
     toasts.push(Toast::new(message));
 }
 
+/// Compute `(card_x, card_w, max_chars)` for a toast card on a surface of width
+/// `surface_w` with cell width `cell_w`. Returns `None` when the surface is too
+/// narrow to fit the margins or `cell_w` is non-positive/non-finite.
+fn card_geometry(msg_chars: usize, surface_w: f32, cell_w: f32) -> Option<(f32, f32, usize)> {
+    let avail_w = surface_w - 2.0 * MARGIN_RIGHT;
+    if avail_w <= 1.0 || cell_w <= 0.0 || !cell_w.is_finite() {
+        return None;
+    }
+    let text_w = msg_chars as f32 * cell_w;
+    let card_w = (text_w + 2.0 * PAD_X).clamp(MIN_W, MAX_W).min(avail_w);
+    let card_x = surface_w - MARGIN_RIGHT - card_w;
+    let max_chars = ((card_w - 2.0 * PAD_X).max(0.0) / cell_w).floor() as usize;
+    Some((card_x, card_w, max_chars))
+}
+
+/// Sanitize a toast message for single-line overlay rendering: flatten tabs and
+/// line breaks into spaces and drop other Unicode control characters (C0/C1/DEL).
+fn sanitize_toast_text(message: &str) -> String {
+    message
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// Truncate `message` to at most `max_chars` Unicode scalar values, appending
+/// `'…'` when shortened. Returns an empty string when `max_chars == 0`.
+fn fit_toast_text(message: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if message.chars().count() <= max_chars {
+        return message.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let head: String = message.chars().take(max_chars - 1).collect();
+    format!("{head}…")
+}
+
 /// Paint all live toasts and advance their phases.  Dead toasts are removed.
 /// Returns `true` if any toast is still alive (caller should keep `Poll`/`WaitUntil`).
 ///
@@ -181,13 +232,11 @@ pub(crate) fn paint_toasts(
         // Measure the text to size the card.  We use a simple char-count * cell_w
         // approximation since we can't render-measure without a full shape pass;
         // the result looks fine at typical font sizes.
-        let msg_chars = toast.message.chars().count();
-        let text_w = msg_chars as f32 * m.width;
-        let card_w = (text_w + 2.0 * PAD_X)
-            .clamp(MIN_W, MAX_W)
-            .min(sw as f32 - 2.0 * MARGIN_RIGHT);
+        let n = toast.message.chars().count();
+        let Some((card_x, card_w, max_chars)) = card_geometry(n, sw as f32, m.width) else {
+            continue;
+        };
         let card_h = cell_h + 2.0 * PAD_Y;
-        let card_x = sw as f32 - MARGIN_RIGHT - card_w;
         let card_y = y;
 
         // Glass card background: the shared E3 floating-surface fill, scaled to
@@ -235,19 +284,11 @@ pub(crate) fn paint_toasts(
         let text_fg = [fg[0], fg[1], fg[2], alpha];
         let tx = (card_x + PAD_X).round();
         let ty = (card_y + (card_h - cell_h) * 0.5).round();
-        // Clip the message to MAX_W minus padding.
-        let max_chars = ((card_w - 2.0 * PAD_X) / m.width).floor() as usize;
-        let displayed: String = if toast.message.chars().count() <= max_chars {
-            toast.message.clone()
-        } else {
-            let tail: String = toast
-                .message
-                .chars()
-                .take(max_chars.saturating_sub(1))
-                .collect();
-            format!("{tail}…")
-        };
-        renderer.push_overlay_glyph_px_str(tx, ty, &displayed, text_fg);
+        // Clip the message to fit inside the card minus horizontal padding.
+        let displayed = fit_toast_text(&toast.message, max_chars);
+        if !displayed.is_empty() {
+            renderer.push_overlay_glyph_px_str(tx, ty, &displayed, text_fg);
+        }
 
         y += card_h + GAP;
     }
@@ -341,5 +382,44 @@ mod tests {
         let mut t = Toast::new("old");
         t.created = Instant::now() - (TOTAL + Duration::from_millis(50));
         assert!(!t.alive());
+    }
+
+    #[test]
+    fn fit_toast_text_truncates_with_ellipsis_and_handles_zero() {
+        let msg = "Blocked link scheme: mailto";
+        assert_eq!(fit_toast_text(msg, 0), "");
+        assert_eq!(fit_toast_text(msg, 1), "…");
+        assert_eq!(fit_toast_text(msg, 27), msg);
+        assert_eq!(fit_toast_text(msg, 10), "Blocked l…");
+    }
+
+    #[test]
+    fn card_geometry_guards_narrow_and_degenerate_inputs() {
+        assert!(card_geometry(20, 20.0, 8.0).is_none());
+        assert!(card_geometry(20, 800.0, 0.0).is_none());
+        assert!(card_geometry(20, 800.0, f32::NAN).is_none());
+
+        // Narrow surface (wider than margins, narrower than padding): card stays
+        // positive-width and max_chars clamps cleanly to 0.
+        let (x, w, max_chars) = card_geometry(20, 50.0, 8.0).unwrap();
+        assert!(w > 0.0 && w <= 50.0 - 2.0 * MARGIN_RIGHT);
+        assert!((x - MARGIN_RIGHT).abs() < 0.01);
+        assert_eq!(max_chars, 0);
+
+        // Standard window: card fits within [MIN_W, MAX_W] with right margin.
+        let (x, w, max_chars) = card_geometry(27, 960.0, 8.0).unwrap();
+        assert!((MIN_W..=MAX_W).contains(&w));
+        assert!((x + w + MARGIN_RIGHT - 960.0).abs() < 0.01);
+        assert_eq!(max_chars, 27);
+    }
+
+    #[test]
+    fn toast_new_sanitizes_control_chars_for_single_line_card() {
+        let plain = Toast::new("Blocked link scheme: mailto");
+        assert_eq!(plain.message, "Blocked link scheme: mailto");
+
+        let dirty = Toast::new("Failed\topen:\r\n\x1b[31merr\x07\u{009b}201~");
+        assert_eq!(dirty.message, "Failed open:  [31merr201~");
+        assert!(!dirty.message.chars().any(char::is_control));
     }
 }
