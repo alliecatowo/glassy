@@ -1137,4 +1137,63 @@ fn command_blocks_split_fold_guard_gutter_y_bounds_and_badgeless_caret_affordanc
             use_dim_color_for_right: true,
         }
     );
+
+    // 4) Cards-mode placement matrix across badgeless & badged foldable rows:
+    //    every padding/cell-width combination produces a visible caret strictly
+    //    separated from both the left accent rail and col 0, and badgeless rows
+    //    never leak exit-status glyphs.
+    for &pad_left in &[0.0_f32, 4.0, 10.4, 14.0, 16.0, 24.0] {
+        for &cell_w in &[8.0_f32, 10.0, 11.5] {
+            let rail = command_block_left_rail_span(pad_left, cell_w);
+            let rail_reserve = rail.map(|(_, rw)| rw + 2.0).unwrap_or(0.0);
+            let placement = fold_caret_placement_with_rail(pad_left, cell_w, rail_reserve);
+            let grid_w = 80.0 * cell_w;
+            let surface_w = pad_left + grid_w + pad_left;
+
+            for folded in [false, true] {
+                let expected_caret = if folded { '\u{25B8}' } else { '\u{25BE}' };
+
+                // Badgeless foldable row: caret in left gutter OR standalone on right.
+                let badgeless = plan_prompt_row_render("", true, folded, placement);
+                match (badgeless.gutter_caret, badgeless.right_text) {
+                    (Some((gx, ch)), None) => {
+                        assert_eq!(ch, expected_caret);
+                        assert!(gx >= 0.0 && gx + cell_w <= pad_left.floor());
+                        if let Some((rx, _)) = rail {
+                            assert!(gx + cell_w <= rx);
+                        }
+                        assert!(!badgeless.use_dim_color_for_right);
+                    }
+                    (None, Some(rt)) => {
+                        assert_eq!(rt, expected_caret.to_string());
+                        assert!(badgeless.use_dim_color_for_right);
+                        let tw = rt.chars().count() as f32 * cell_w;
+                        let bx = command_block_badge_x(pad_left, grid_w, surface_w, tw, cell_w);
+                        assert!(bx >= pad_left && bx + tw <= surface_w);
+                    }
+                    other => panic!("unexpected badgeless cards render plan: {other:?}"),
+                }
+
+                // Badged foldable row: keeps exit badge and never loses fold caret.
+                let badged = plan_prompt_row_render("\u{2713} 820ms", true, folded, placement);
+                let rt = badged
+                    .right_text
+                    .expect("badged row must render right_text");
+                assert!(rt.contains('\u{2713}'));
+                assert!(!badged.use_dim_color_for_right);
+                match badged.gutter_caret {
+                    Some((gx, ch)) => {
+                        assert_eq!(ch, expected_caret);
+                        assert!(gx >= 0.0 && gx + cell_w <= pad_left.floor());
+                    }
+                    None => {
+                        assert!(rt.starts_with(expected_caret));
+                    }
+                }
+                let tw = rt.chars().count() as f32 * cell_w;
+                let bx = command_block_badge_x(pad_left, grid_w, surface_w, tw, cell_w);
+                assert!(bx >= pad_left && bx + tw <= surface_w);
+            }
+        }
+    }
 }

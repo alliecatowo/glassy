@@ -26,9 +26,10 @@
 //! height. glassy's single-pane render loop iterates alacritty's
 //! `display_iter` 1:1 with screen rows, so a zero-height collapse would require
 //! re-flowing the whole viewport. Instead this implements a *visual* fold: the
-//! folded output rows are dimmed and overlaid with a "… N lines hidden" summary
-//! bar, so the block reads as collapsed without disturbing the grid geometry.
-//! Full row-elision is tracked as a follow-up.
+//! folded output rows are visually concealed behind an opaque
+//! `"▸ N lines hidden"` summary bar and an opaque recessed body veil, so
+//! hidden output cannot bleed through while preserving 1:1 grid geometry.
+//! Full row-elision remains a separate follow-up.
 
 use super::*;
 use crate::pty::CommandBlock;
@@ -93,6 +94,13 @@ impl FoldState {
             self.folded.insert(block_id);
             true
         }
+    }
+
+    /// Unfold the block with `block_id` if currently folded. Returns `true` if
+    /// it was folded (and is now unfolded), or `false` if it was already
+    /// expanded.
+    pub fn unfold(&mut self, block_id: u64) -> bool {
+        self.folded.remove(&block_id)
     }
 
     /// Whether any block is folded (drives whether the render path does the extra
@@ -230,7 +238,7 @@ pub(crate) fn build_badges(
     out
 }
 
-/// A folded output range to dim + summarize, in viewport rows.
+/// A folded output range to conceal + summarize, in viewport rows.
 pub(crate) struct FoldRange {
     /// First viewport row of the folded output (inclusive).
     pub start_vp: usize,
@@ -434,8 +442,11 @@ impl App {
     /// Select a finished command's output body (`[output_row.max(prompt_row + 1),
     /// end_row)`) as one `Lines`-granularity selection, for the gutter
     /// click-to-select affordance. `block_id` identifies the block, as returned
-    /// by [`Self::command_block_gutter_click_at`]. Returns `false` (no-op) if
-    /// the block no longer exists, hasn't finished, or has an empty output range.
+    /// by [`Self::command_block_gutter_click_at`]. Selecting a folded block's
+    /// output automatically unfolds it (and requests a full redraw) so the
+    /// selection is immediately visible rather than concealed behind the opaque
+    /// fold veil. Returns `false` (no-op, leaving fold state unchanged) if the
+    /// block no longer exists, hasn't finished, or has an empty output range.
     pub(crate) fn select_command_output(&mut self, block_id: u64) -> bool {
         let Some(pty) = self.pty.as_ref() else {
             return false;
@@ -456,15 +467,17 @@ impl App {
         let cols = term.grid().columns();
         let oldest = -(term.grid().history_size() as i32);
         let newest = term.grid().screen_lines() as i32 - 1;
-        let Some((start, end)) =
-            output_selection_points(range.0, range.1, range.2, cols, oldest, newest)
-        else {
-            return false;
-        };
-        let mut sel = Selection::new(SelectionType::Lines, start, Side::Left);
-        sel.update(end, Side::Right);
-        term.selection = Some(sel);
-        true
+        let selection = output_selection_points(range.0, range.1, range.2, cols, oldest, newest);
+        if let Some((start, end)) = selection {
+            let mut sel = Selection::new(SelectionType::Lines, start, Side::Left);
+            sel.update(end, Side::Right);
+            term.selection = Some(sel);
+        }
+        drop(term);
+        if unfold_on_output_selection(&mut self.fold_state, block_id, selection) {
+            self.force_full_redraw = true;
+        }
+        selection.is_some()
     }
 
     /// Headless capture hook (`GLASSY_CMDBLOCK`): seed the active pane's
@@ -579,10 +592,11 @@ impl App {
     }
 
     /// Paint command-block overlays: the opt-in card chrome band behind each
-    /// finished block, the dim + "… N lines hidden" summary for each folded
-    /// output range, and the right-aligned exit-status/duration badge (with a
-    /// fold caret) on each visible finished prompt row. Associated fn (no
-    /// `&self`) so it composes with the caller's live `&mut Renderer` borrow.
+    /// finished block, the opaque summary bar + recessed body veil visually
+    /// concealing each folded output range (preserving 1:1 grid geometry), and
+    /// the right-aligned exit-status/duration badge chip (or fold caret) on each
+    /// visible finished prompt row. Associated fn (no `&self`) so it composes
+    /// with the caller's live `&mut Renderer` borrow.
     pub(crate) fn paint_command_blocks(
         renderer: &mut Renderer,
         cols: usize,
@@ -609,28 +623,22 @@ impl App {
         };
         let rail_reserve = rail_span.map(|(_, rw)| rw + 2.0).unwrap_or(0.0);
         let caret_placement = fold_caret_placement_with_rail(pad_l, cw, rail_reserve);
+        let palette = cards_visual_palette(color::default_bg(), color::default_fg());
 
-        // 0) Card chrome bands (`command_blocks = cards`): a subtle glass tint
-        //    across the block's width plus a colored left rail, painted first so
-        //    the fold-dim scrim and badge text (below) still read cleanly on top.
-        //    These composite over already-rendered glyphs (this pass runs after
-        //    the cell/text pass), so the tint alpha is kept low enough that text
-        //    stays fully legible — the same trick the fold dim scrim already
-        //    relies on, just much subtler.
+        // 0) Card chrome bands (`command_blocks = cards`): a restrained theme-derived
+        //    tint (`[fg, alpha]`) plus a 1px top separator hairline and exit-colored
+        //    left rail, painted first so fold overlays and badges read cleanly on top.
         for band in bands {
             if band.start_vp >= rows {
                 continue;
             }
             let y0 = band.start_vp as f32 * chh + pad_t + goy;
-            let h = (band.end_vp.min(rows) - band.start_vp) as f32 * chh;
+            let h = band.end_vp.min(rows).saturating_sub(band.start_vp) as f32 * chh;
             if h <= 0.0 {
                 continue;
             }
-            // Theme-derived tint (never a hardcoded white): the same elevation
-            // math the GUI's own raised-surface fills use, at a much lower
-            // alpha since this sits over live terminal text rather than chrome.
-            let tint = gui::glass_elevate(color::default_bg(), 0.10);
-            renderer.push_overlay_px(pad_l, y0, grid_w, h, [tint[0], tint[1], tint[2], 0.10]);
+            renderer.push_overlay_px(pad_l, y0, grid_w, h, palette.card_fill);
+            renderer.push_overlay_px(pad_l, y0.round(), grid_w, 1.0, palette.card_hairline);
             // Left accent rail strictly inside the left margin (never overlapping
             // column 0 glyphs), colored by exit status so card + badge read as one.
             if let Some((rx, rw)) = rail_span {
@@ -639,38 +647,60 @@ impl App {
                     y0,
                     rw,
                     h,
-                    [band.accent[0], band.accent[1], band.accent[2], 0.55],
+                    [
+                        band.accent[0],
+                        band.accent[1],
+                        band.accent[2],
+                        palette.rail_alpha,
+                    ],
                 );
             }
         }
 
-        // 1) Folded output ranges: dim the body and stamp a summary bar on the
-        //    first hidden row so the block reads as collapsed.
+        // 1) Folded output ranges: opaque summary bar over the first hidden row
+        //    plus an opaque recessed body veil over any remaining hidden rows
+        //    (100% concealment with zero glyph bleed-through), framed by a
+        //    summary separator and a crisp bottom hairline.
         for fr in folds {
             if fr.start_vp >= rows {
                 continue;
             }
+            let end_vp = fr.end_vp.min(rows);
             let y0 = fr.start_vp as f32 * chh + pad_t + goy;
-            let h = (fr.end_vp.min(rows) - fr.start_vp) as f32 * chh;
+            let h = end_vp.saturating_sub(fr.start_vp) as f32 * chh;
             if h <= 0.0 {
                 continue;
             }
-            // The first row replaces real glyphs. A translucent scrim there
-            // would blend the command output into the summary (#97).
-            let bg = color::default_bg();
-            renderer.push_overlay_px(pad_l, y0, grid_w, chh, [bg[0], bg[1], bg[2], 1.0]);
-            if h > chh {
+            // The first row replaces real glyphs, so its bar is fully opaque;
+            // a translucent scrim would blend output into the summary (#97).
+            let summary_h = chh.min(h);
+            renderer.push_overlay_px(pad_l, y0, grid_w, summary_h, palette.fold_summary_bg);
+            if h > summary_h {
                 renderer.push_overlay_px(
                     pad_l,
-                    y0 + chh,
+                    y0 + summary_h,
                     grid_w,
-                    h - chh,
-                    [bg[0], bg[1], bg[2], 0.55],
+                    h - summary_h,
+                    palette.fold_body_bg,
+                );
+                renderer.push_overlay_px(
+                    pad_l,
+                    (y0 + summary_h - 1.0).round(),
+                    grid_w,
+                    1.0,
+                    palette.fold_summary_hairline,
                 );
             }
+            renderer.push_overlay_px(
+                pad_l,
+                (y0 + h - 1.0).round(),
+                grid_w,
+                1.0,
+                palette.card_hairline,
+            );
             let (inset, summary) = fold_summary(fr.hidden_lines, cols);
             let tx = (pad_l + inset as f32 * cw).round();
-            renderer.push_overlay_glyph_px_str(tx, y0.round(), &summary, gui::fg_dim());
+            renderer.push_overlay_glyph_px_str(tx, y0.round(), &summary, palette.fold_summary_fg);
         }
 
         // 2) Exit-status badges and/or fold carets on each finished prompt row.
@@ -680,18 +710,33 @@ impl App {
             }
             let y = b.vp_row as f32 * chh + pad_t + goy;
             let plan = plan_prompt_row_render(&b.text, b.foldable, b.folded, caret_placement);
+            let caret_col = if b.folded {
+                palette.caret_folded_fg
+            } else {
+                palette.caret_fg
+            };
             if let Some((x, caret)) = plan.gutter_caret {
-                renderer.push_overlay_glyph_px(x, y.round(), caret, gui::fg_dim());
+                renderer.push_overlay_glyph_px(x, y.round(), caret, caret_col);
             }
             if let Some(right_text) = plan.right_text {
                 // Right-aligned badge or standalone caret inside the grid's right
-                // edge, clamped within the surface without crossing `pad_left`.
+                // edge, backed by a subtle rounded chip clamped within `[pad_l, sw]`.
                 let w = renderer.text_width_px(&right_text);
                 let bx = command_block_badge_x(pad_l, grid_w, sw as f32, w, cw);
+                let (cx, cy, cw_chip, ch_chip) =
+                    command_block_badge_chip_rect(bx, y, w, cw, chh, pad_l, sw as f32);
+                renderer.push_overlay_rrect_px(
+                    cx,
+                    cy,
+                    cw_chip,
+                    ch_chip,
+                    4.0,
+                    palette.badge_chip_bg,
+                );
                 let col = if plan.use_dim_color_for_right {
-                    gui::fg_dim()
+                    caret_col
                 } else {
-                    b.color
+                    ensure_badge_contrast(b.color, palette.badge_chip_bg)
                 };
                 renderer.push_overlay_glyph_px_str(bx.round(), y.round(), &right_text, col);
             }
@@ -702,6 +747,167 @@ impl App {
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
+
+/// Theme-derived visual tokens for command-block Cards, collapsed fold bars,
+/// opaque folded body veils, fold carets, and right-aligned badge/caret chips.
+///
+/// Every token is derived purely from the active theme's `(bg, fg)` pair so
+/// expanded Cards, collapsed summary bars, and badgeless fold carets maintain
+/// a calm, legible visual hierarchy on both dark and light themes without
+/// hardcoded grays or white-on-white clipping.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CardsVisualPalette {
+    /// Subtle overlay tint painted over expanded Cards (`[fg, alpha]`).
+    /// Composited over `bg`, this shifts the card surface calmly toward `fg`
+    /// while leaving default `fg` glyphs unshifted (`0%` contrast loss).
+    pub card_fill: [f32; 4],
+    /// 1px top hairline divider separating adjacent finished Cards (and framing
+    /// the lower edge of a collapsed fold region).
+    pub card_hairline: [f32; 4],
+    /// Alpha applied to the left exit-status accent rail (`success`/`danger`).
+    pub rail_alpha: f32,
+    /// Fully opaque (`alpha = 1.0`) background for the first hidden row of a
+    /// folded command block, completely masking underlying row-0 glyphs so
+    /// there is zero overprint behind the fold summary label.
+    pub fold_summary_bg: [f32; 4],
+    /// 1px bottom hairline separating the fold summary bar from the recessed
+    /// folded body below when more than one hidden row is visible.
+    pub fold_summary_hairline: [f32; 4],
+    /// Foreground color for the `▸ N lines hidden` label on `fold_summary_bg`.
+    pub fold_summary_fg: [f32; 4],
+    /// Fully opaque (`alpha = 1.0`) recessed body veil painted over remaining
+    /// hidden rows (`start_vp + 1 .. end_vp`), visually concealing all folded
+    /// output with zero glyph bleed-through while reading as a recessed
+    /// placeholder between `bg` and `card_fill`.
+    pub fold_body_bg: [f32; 4],
+    /// Foreground color for expanded fold carets (`▾`).
+    pub caret_fg: [f32; 4],
+    /// Foreground color for folded carets (`▸`).
+    pub caret_folded_fg: [f32; 4],
+    /// Subtle rounded chip fill painted immediately behind right-aligned
+    /// exit-status badges and narrow-gutter standalone fold carets.
+    pub badge_chip_bg: [f32; 4],
+}
+
+/// Derive a complete [`CardsVisualPalette`] from the active theme's `(bg, fg)`
+/// colors.
+pub fn cards_visual_palette(bg: [f32; 4], fg: [f32; 4]) -> CardsVisualPalette {
+    let is_light = color::luma(bg) > 0.5;
+    let summary_t = if is_light { 0.085 } else { 0.115 };
+    let body_t = if is_light { 0.030 } else { 0.035 };
+    let fold_summary_bg = [
+        (bg[0] + (fg[0] - bg[0]) * summary_t).clamp(0.0, 1.0),
+        (bg[1] + (fg[1] - bg[1]) * summary_t).clamp(0.0, 1.0),
+        (bg[2] + (fg[2] - bg[2]) * summary_t).clamp(0.0, 1.0),
+        1.0,
+    ];
+    let fold_body_bg = [
+        (bg[0] + (fg[0] - bg[0]) * body_t).clamp(0.0, 1.0),
+        (bg[1] + (fg[1] - bg[1]) * body_t).clamp(0.0, 1.0),
+        (bg[2] + (fg[2] - bg[2]) * body_t).clamp(0.0, 1.0),
+        1.0,
+    ];
+    CardsVisualPalette {
+        card_fill: [fg[0], fg[1], fg[2], if is_light { 0.055 } else { 0.065 }],
+        card_hairline: [fg[0], fg[1], fg[2], if is_light { 0.12 } else { 0.14 }],
+        rail_alpha: if is_light { 0.72 } else { 0.65 },
+        fold_summary_bg,
+        fold_summary_hairline: [fg[0], fg[1], fg[2], if is_light { 0.14 } else { 0.16 }],
+        fold_summary_fg: [fg[0], fg[1], fg[2], if is_light { 1.0 } else { 0.92 }],
+        fold_body_bg,
+        caret_fg: [fg[0], fg[1], fg[2], if is_light { 0.88 } else { 0.85 }],
+        caret_folded_fg: [fg[0], fg[1], fg[2], 1.0],
+        badge_chip_bg: [
+            fold_summary_bg[0],
+            fold_summary_bg[1],
+            fold_summary_bg[2],
+            0.94,
+        ],
+    }
+}
+
+fn srgb_channel_to_linear(channel: f32) -> f64 {
+    let c = f64::from(channel.clamp(0.0, 1.0));
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG 2.1 relative luminance for an sRGB RGBA color (ignoring alpha).
+fn srgb_relative_luminance(rgba: [f32; 4]) -> f64 {
+    0.2126 * srgb_channel_to_linear(rgba[0])
+        + 0.7152 * srgb_channel_to_linear(rgba[1])
+        + 0.0722 * srgb_channel_to_linear(rgba[2])
+}
+
+/// WCAG 2.1 contrast ratio in `[1.0, 21.0]` between two sRGB colors.
+fn wcag_contrast_ratio(a: [f32; 4], b: [f32; 4]) -> f64 {
+    let la = srgb_relative_luminance(a);
+    let lb = srgb_relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Guarantee WCAG AA text contrast (`>= 4.55:1`, leaving safe rounding headroom
+/// above `4.50:1` after 8-bit sRGB quantization) for an exit-status badge
+/// accent rendered over `chip_bg`, without mutating global theme palettes.
+///
+/// Colors that already meet `>= 4.55:1` are returned bit-for-bit unchanged.
+/// Colors below the threshold are nudged along the hue-preserving ray toward
+/// black (on light chips) or white (on dark chips) via binary search for the
+/// minimal adjustment that achieves `>= 4.55:1`. Non-finite inputs degrade
+/// safely to finite fallbacks (high-contrast black/white when `chip_bg` RGB
+/// are finite and `accent` is non-finite, or clamped sanitized `accent` when
+/// `chip_bg` RGB are non-finite).
+pub fn ensure_badge_contrast(accent: [f32; 4], chip_bg: [f32; 4]) -> [f32; 4] {
+    const MIN_CR: f64 = 4.55;
+    if !chip_bg[..3].iter().all(|c| c.is_finite()) {
+        fn sanitize(c: f32) -> f32 {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        }
+        return accent.map(sanitize);
+    }
+    if !accent.iter().all(|c| c.is_finite()) {
+        return if srgb_relative_luminance(chip_bg) > 0.1791 {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+    }
+    if wcag_contrast_ratio(accent, chip_bg) >= MIN_CR {
+        return accent;
+    }
+    let target = if srgb_relative_luminance(chip_bg) > 0.1791 {
+        [0.0_f32, 0.0, 0.0]
+    } else {
+        [1.0_f32, 1.0, 1.0]
+    };
+    let lerp = |t: f32| -> [f32; 4] {
+        [
+            (accent[0] + (target[0] - accent[0]) * t).clamp(0.0, 1.0),
+            (accent[1] + (target[1] - accent[1]) * t).clamp(0.0, 1.0),
+            (accent[2] + (target[2] - accent[2]) * t).clamp(0.0, 1.0),
+            accent[3],
+        ]
+    };
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if wcag_contrast_ratio(lerp(mid), chip_bg) >= MIN_CR {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lerp(hi)
+}
 
 /// Keep the summary within the grid, dropping the inset before shortening it.
 fn fold_summary(lines: usize, cols: usize) -> (usize, String) {
@@ -783,6 +989,45 @@ pub fn command_block_badge_x(
     (pad_left + grid_w - badge_w - cell_w * 0.5)
         .min(surface_w - badge_w)
         .max(pad_left)
+}
+
+/// Compute the `(x, y, w, h)` pixel rectangle for the subtle rounded chip
+/// behind a right-aligned command-block badge or narrow-gutter fold caret.
+///
+/// Adds a horizontal pad `(cell_w * 0.4).round().max(4.0)` around
+/// `[bx, bx + text_w]` and a 1 px vertical inset inside the prompt row, while
+/// clamping horizontally within `[pad_left, surface_w]` so the chip never
+/// crosses into the left gutter/rail or clips past the right edge.
+pub fn command_block_badge_chip_rect(
+    bx: f32,
+    y: f32,
+    text_w: f32,
+    cell_w: f32,
+    cell_h: f32,
+    pad_left: f32,
+    surface_w: f32,
+) -> (f32, f32, f32, f32) {
+    if !bx.is_finite()
+        || !y.is_finite()
+        || !text_w.is_finite()
+        || !cell_w.is_finite()
+        || !cell_h.is_finite()
+        || !pad_left.is_finite()
+        || !surface_w.is_finite()
+    {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let left_bound = pad_left.max(0.0);
+    if text_w <= 0.0 || cell_h <= 0.0 || surface_w <= left_bound {
+        return (left_bound, y.round(), 0.0, 0.0);
+    }
+    let chip_pad = (cell_w * 0.4).round().max(4.0);
+    let x0 = (bx - chip_pad).floor().clamp(left_bound, surface_w);
+    let x1 = (bx + text_w + chip_pad).ceil().clamp(x0, surface_w);
+    let v_inset = if cell_h >= 4.0 { 1.0 } else { 0.0 };
+    let cy = (y + v_inset).round();
+    let ch = (cell_h - 2.0 * v_inset).max(0.0).round();
+    (x0, cy, x1 - x0, ch)
 }
 
 /// Apply live config-reload updates for `command_blocks`, `command_badges`, and
@@ -966,6 +1211,20 @@ pub fn output_selection_points(
     ))
 }
 
+/// Unfold `block_id` in `fold_state` when selecting its output succeeded
+/// (`selection.is_some()`), so the opaque fold veil clears immediately and the
+/// selected lines are visible. Returns `true` when `block_id` was previously
+/// folded (signaling that a full redraw is needed); leaves `fold_state`
+/// untouched and returns `false` when `selection` is `None` or the block was
+/// already expanded.
+pub(crate) fn unfold_on_output_selection(
+    fold_state: &mut FoldState,
+    block_id: u64,
+    selection: Option<(Point, Point)>,
+) -> bool {
+    selection.is_some() && fold_state.unfold(block_id)
+}
+
 /// Convert HSV (hue 0..360, saturation/value 0..1) to an sRGB `(r, g, b)` triple
 /// with each component in `0..=255`. Used by the `GLASSY_IMGDEMO` swatch generator.
 fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
@@ -1046,6 +1305,116 @@ mod tests {
         assert!(!f.toggle(5)); // now unfolded
         assert!(!f.is_folded(5));
         assert!(!f.any());
+    }
+
+    #[test]
+    fn fold_state_unfold_removes_only_targeted_block() {
+        let mut f = FoldState::default();
+        assert!(!f.unfold(10));
+        assert!(!f.any());
+
+        assert!(f.toggle(10));
+        assert!(f.toggle(20));
+        assert!(f.is_folded(10));
+        assert!(f.is_folded(20));
+
+        // Unfolding block 10 returns true and leaves block 20 folded.
+        assert!(f.unfold(10));
+        assert!(!f.is_folded(10));
+        assert!(f.is_folded(20));
+        assert!(f.any());
+
+        // Unfolding an already-unfolded or unknown block returns false and preserves other folds.
+        assert!(!f.unfold(10));
+        assert!(!f.unfold(99));
+        assert!(f.is_folded(20));
+
+        // Unfolding the last folded block empties the set.
+        assert!(f.unfold(20));
+        assert!(!f.is_folded(20));
+        assert!(!f.any());
+    }
+
+    #[test]
+    fn unfold_on_output_selection_reveals_folded_block_and_preserves_other_folds() {
+        let mut blocks = VecDeque::new();
+        // Block 10: finished, output rows 3..8 (5 lines).
+        blocks.push_back(block(10, 2, Some(3), Some(8), Some(0)));
+        // Block 20: finished, output rows 10..15 (5 lines).
+        blocks.push_back(block(20, 9, Some(10), Some(15), Some(1)));
+        // Block 30: finished with empty output (output_row == end_row == 16).
+        blocks.push_back(block(30, 15, Some(16), Some(16), Some(0)));
+        // Block 40: still running (end_row is None).
+        blocks.push_back(block(40, 17, Some(18), None, None));
+
+        let mut folds = FoldState::default();
+        folds.toggle(10);
+        folds.toggle(20);
+        folds.toggle(30);
+        folds.toggle(40);
+
+        // Initially both output-bearing folded blocks (10 and 20) are veiled.
+        let initial_ranges = build_fold_ranges(&blocks, &folds, 0, 24);
+        assert_eq!(initial_ranges.len(), 2);
+        assert_eq!(
+            (initial_ranges[0].start_vp, initial_ranges[0].end_vp),
+            (3, 8)
+        );
+        assert_eq!(
+            (initial_ranges[1].start_vp, initial_ranges[1].end_vp),
+            (10, 15)
+        );
+
+        // Empty output or zero-width grid (selection == None) must NOT mutate fold state.
+        let empty_sel = output_selection_points(15, 16, 16, 80, -100, 23);
+        assert!(empty_sel.is_none());
+        assert!(!unfold_on_output_selection(&mut folds, 30, empty_sel));
+        assert!(folds.is_folded(30));
+
+        let no_cols_sel = output_selection_points(2, 3, 8, 0, -100, 23);
+        assert!(no_cols_sel.is_none());
+        assert!(!unfold_on_output_selection(&mut folds, 10, no_cols_sel));
+        assert!(folds.is_folded(10));
+
+        // Unfinished block (no end_row => no selection) must NOT mutate fold state.
+        let unfinished_sel = blocks[3]
+            .output_row
+            .zip(blocks[3].end_row)
+            .and_then(|(o, e)| output_selection_points(blocks[3].prompt_row, o, e, 80, -100, 23));
+        assert!(unfinished_sel.is_none());
+        assert!(!unfold_on_output_selection(&mut folds, 40, unfinished_sel));
+        assert!(folds.is_folded(40));
+
+        // Successful output selection on folded block 10 unfolds ONLY block 10 so
+        // `build_fold_ranges` immediately stops masking rows 3..8 while preserving block 20.
+        let sel_10 = output_selection_points(2, 3, 8, 80, -100, 23);
+        assert!(sel_10.is_some());
+        assert!(unfold_on_output_selection(&mut folds, 10, sel_10));
+        assert!(!folds.is_folded(10));
+        assert!(folds.is_folded(20));
+
+        let ranges_after = build_fold_ranges(&blocks, &folds, 0, 24);
+        assert_eq!(ranges_after.len(), 1);
+        assert_eq!(
+            (
+                ranges_after[0].start_vp,
+                ranges_after[0].end_vp,
+                ranges_after[0].hidden_lines,
+            ),
+            (10, 15, 5)
+        );
+
+        let badges_after = build_badges(&blocks, &folds, 0, 24, true, true);
+        assert_eq!(badges_after.len(), 3);
+        assert_eq!(badges_after[0].vp_row, 2);
+        assert!(!badges_after[0].folded);
+        assert_eq!(badges_after[1].vp_row, 9);
+        assert!(badges_after[1].folded);
+
+        // Selecting an already-unfolded block returns false (no redundant redraw)
+        // and still preserves unrelated folded blocks.
+        assert!(!unfold_on_output_selection(&mut folds, 10, sel_10));
+        assert!(folds.is_folded(20));
     }
 
     #[test]
@@ -1546,5 +1915,537 @@ mod tests {
             false,
         ));
         assert!(!folds.any());
+    }
+
+    fn rgb_to_rgba(rgb: alacritty_terminal::vte::ansi::Rgb) -> [f32; 4] {
+        [
+            rgb.r as f32 / 255.0,
+            rgb.g as f32 / 255.0,
+            rgb.b as f32 / 255.0,
+            1.0,
+        ]
+    }
+
+    /// Exact premultiplied Porter-Duff source-over compositing matching
+    /// `Renderer::push_overlay_px` / `push_overlay_rrect_px` on the UNORM surface.
+    fn composite_over(src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
+        let a = src[3].clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        [
+            src[0] * a + dst[0] * inv,
+            src[1] * a + dst[1] * inv,
+            src[2] * a + dst[2] * inv,
+            a + dst[3] * inv,
+        ]
+    }
+
+    fn max_rgb_delta_255(a: [f32; 4], b: [f32; 4]) -> f32 {
+        (a[0] - b[0])
+            .abs()
+            .max((a[1] - b[1]).abs())
+            .max((a[2] - b[2]).abs())
+            * 255.0
+    }
+
+    const REPRESENTATIVE_THEMES: &[&str] = &[
+        "tokyo-night",
+        "catppuccin-mocha",
+        "ayu-dark",
+        "nord",
+        "dracula",
+        "one-light",
+        "github-light",
+        "rose-pine-dawn",
+        "catppuccin-latte",
+        "gruvbox-light",
+    ];
+
+    const AAA_REPRESENTATIVE_THEMES: &[&str] = &[
+        "tokyo-night",
+        "catppuccin-mocha",
+        "ayu-dark",
+        "nord",
+        "dracula",
+        "one-light",
+        "github-light",
+        "gruvbox-light",
+    ];
+
+    #[test]
+    fn cards_visual_palette_surface_separation_and_live_text_contrast_across_themes() {
+        for &name in REPRESENTATIVE_THEMES {
+            let theme = crate::color::theme_by_name(name)
+                .unwrap_or_else(|| panic!("missing built-in theme {name}"));
+            let bg = rgb_to_rgba(theme.bg());
+            let fg = rgb_to_rgba(theme.fg());
+            let palette = cards_visual_palette(bg, fg);
+
+            // 1) Calm, restrained card surface separation over bg (never invisible
+            //    white-on-white clipping, never heavy/busy).
+            let card_surf = composite_over(palette.card_fill, bg);
+            let card_bg_contrast = wcag_contrast_ratio(card_surf, bg);
+            let card_bg_delta = max_rgb_delta_255(card_surf, bg);
+            assert!(
+                (1.07..=1.35).contains(&card_bg_contrast),
+                "{name}: card/bg contrast {card_bg_contrast:.3} outside [1.07, 1.35]"
+            );
+            assert!(
+                card_bg_delta >= 8.0,
+                "{name}: card/bg max RGB delta {card_bg_delta:.1}/255 must clearly beat legacy <=3"
+            );
+
+            // 2) Live default fg text over card_fill suffers 0% brightness/hue drift
+            //    and maintains strong WCAG contrast (>= 4.5 AA, >= 7.0 AAA on high-contrast
+            //    themes) while preserving >= 93.5% of cursor / ANSI chroma.
+            let fg_on_card = composite_over(palette.card_fill, fg);
+            let fg_drift = max_rgb_delta_255(fg_on_card, fg);
+            assert!(
+                fg_drift < 1e-3,
+                "{name}: default fg drifted by {fg_drift:.6}/255 under card_fill"
+            );
+            assert!(
+                1.0 - palette.card_fill[3] >= 0.935 - 1e-6,
+                "{name}: card_fill alpha {:.3} drops ANSI/cursor preservation below 93.5%",
+                palette.card_fill[3]
+            );
+            let fg_card_contrast = wcag_contrast_ratio(fg_on_card, card_surf);
+            assert!(
+                fg_card_contrast >= 4.5,
+                "{name}: fg/card contrast {fg_card_contrast:.2} < 4.5"
+            );
+            if AAA_REPRESENTATIVE_THEMES.contains(&name) {
+                assert!(
+                    fg_card_contrast >= 7.0,
+                    "{name}: fg/card contrast {fg_card_contrast:.2} < 7.0 (WCAG AAA)"
+                );
+            }
+        }
+
+        // Low-contrast Solarized dark & light themes: preserve clean surface separation
+        // without clipping and retain the vast majority of the theme's own fg/bg contrast.
+        for name in ["solarized-dark", "solarized-light"] {
+            let theme = crate::color::theme_by_name(name)
+                .unwrap_or_else(|| panic!("missing built-in theme {name}"));
+            let bg = rgb_to_rgba(theme.bg());
+            let fg = rgb_to_rgba(theme.fg());
+            let palette = cards_visual_palette(bg, fg);
+            let card_surf = composite_over(palette.card_fill, bg);
+            let fg_on_card = composite_over(palette.card_fill, fg);
+            let raw_contrast = wcag_contrast_ratio(fg, bg);
+            let card_bg_contrast = wcag_contrast_ratio(card_surf, bg);
+            let fg_card_contrast = wcag_contrast_ratio(fg_on_card, card_surf);
+            assert!(
+                (1.05..=1.35).contains(&card_bg_contrast),
+                "{name}: card/bg contrast {card_bg_contrast:.3} outside [1.05, 1.35]"
+            );
+            assert!(max_rgb_delta_255(card_surf, bg) >= 8.0);
+            assert!(max_rgb_delta_255(fg_on_card, fg) < 1e-3);
+            assert!(
+                fg_card_contrast >= raw_contrast * 0.85,
+                "{name}: fg/card {fg_card_contrast:.2} dropped too far below raw {raw_contrast:.2}"
+            );
+        }
+
+        // Universal invariants across all 60 built-in themes.
+        for entry in crate::color::BUILTIN_THEMES {
+            let bg = rgb_to_rgba(entry.theme.bg());
+            let fg = rgb_to_rgba(entry.theme.fg());
+            assert_eq!(
+                color::luma(bg) > 0.5,
+                entry.light,
+                "{}: luma classification must match registry light flag",
+                entry.canonical
+            );
+            let palette = cards_visual_palette(bg, fg);
+            let card_surf = composite_over(palette.card_fill, bg);
+            let fg_on_card = composite_over(palette.card_fill, fg);
+            assert!(
+                max_rgb_delta_255(card_surf, bg) >= 8.0,
+                "{}: card surface must stay clearly visible against bg",
+                entry.canonical
+            );
+            assert!(
+                wcag_contrast_ratio(card_surf, bg) <= 1.35,
+                "{}: card surface contrast must remain restrained",
+                entry.canonical
+            );
+            assert!(max_rgb_delta_255(fg_on_card, fg) < 1e-3);
+        }
+    }
+
+    #[test]
+    fn cards_visual_palette_fold_summary_and_body_opaque_zero_bleed() {
+        for &name in REPRESENTATIVE_THEMES {
+            let theme = crate::color::theme_by_name(name)
+                .unwrap_or_else(|| panic!("missing built-in theme {name}"));
+            let bg = rgb_to_rgba(theme.bg());
+            let fg = rgb_to_rgba(theme.fg());
+            let palette = cards_visual_palette(bg, fg);
+            let card_surf = composite_over(palette.card_fill, bg);
+
+            // Opaque fold summary bar -> exact 0.0 bleed-through of underlying row-0 text.
+            assert_eq!(palette.fold_summary_bg[3], 1.0);
+            let summary_over_bg = composite_over(palette.fold_summary_bg, bg);
+            let summary_over_fg = composite_over(palette.fold_summary_bg, fg);
+            let summary_over_card_fg = composite_over(
+                palette.fold_summary_bg,
+                composite_over(palette.card_fill, fg),
+            );
+            assert_eq!(
+                max_rgb_delta_255(summary_over_bg, summary_over_fg),
+                0.0,
+                "{name}: hidden row-0 text must not bleed through opaque fold summary bar"
+            );
+            assert_eq!(
+                max_rgb_delta_255(summary_over_bg, summary_over_card_fg),
+                0.0
+            );
+
+            // Distinct elevation above both raw bg and expanded Cards.
+            let sum_bg_contrast = wcag_contrast_ratio(summary_over_bg, bg);
+            let sum_card_contrast = wcag_contrast_ratio(summary_over_bg, card_surf);
+            assert!(
+                sum_bg_contrast >= 1.12,
+                "{name}: fold_summary_bg/bg contrast {sum_bg_contrast:.3} < 1.12"
+            );
+            assert!(
+                sum_card_contrast >= 1.04,
+                "{name}: fold_summary_bg/card contrast {sum_card_contrast:.3} < 1.04"
+            );
+
+            // Readable fold summary label on the opaque bar.
+            let summary_fg = composite_over(palette.fold_summary_fg, summary_over_bg);
+            let summary_contrast = wcag_contrast_ratio(summary_fg, summary_over_bg);
+            assert!(
+                summary_contrast >= 4.5,
+                "{name}: fold_summary_fg contrast {summary_contrast:.2} < 4.5"
+            );
+
+            // Opaque fold body veil -> exact 0.0 bleed-through on remaining hidden rows
+            // (`start_vp + 1 .. end_vp`), forming a clean 4-step tonal hierarchy:
+            // bg < fold_body_bg < card_fill < fold_summary_bg.
+            assert_eq!(palette.fold_body_bg[3], 1.0);
+            let body_over_bg = composite_over(palette.fold_body_bg, bg);
+            let body_over_fg = composite_over(palette.fold_body_bg, fg);
+            let body_over_card_fg =
+                composite_over(palette.fold_body_bg, composite_over(palette.card_fill, fg));
+            assert_eq!(
+                max_rgb_delta_255(body_over_bg, body_over_fg),
+                0.0,
+                "{name}: hidden body rows must not bleed through opaque fold_body_bg"
+            );
+            assert_eq!(max_rgb_delta_255(body_over_bg, body_over_card_fg), 0.0);
+            let body_bg_contrast = wcag_contrast_ratio(body_over_bg, bg);
+            let card_bg_contrast = wcag_contrast_ratio(card_surf, bg);
+            assert!(
+                body_bg_contrast > 1.0 && body_bg_contrast < card_bg_contrast,
+                "{name}: fold_body_bg/bg contrast {body_bg_contrast:.3} must sit between 1.0 and card_fill {card_bg_contrast:.3}"
+            );
+            assert!(
+                max_rgb_delta_255(body_over_bg, bg) >= 4.0,
+                "{name}: fold_body_bg must remain visually distinct from bg"
+            );
+            assert!(
+                max_rgb_delta_255(body_over_bg, summary_over_bg) >= 8.0,
+                "{name}: fold_body_bg must remain visually distinct from fold_summary_bg"
+            );
+        }
+
+        // Every one of the 60 built-in themes: opaque summary + opaque body veil,
+        // zero glyph bleed-through, and strict 4-step tonal separation.
+        for entry in crate::color::BUILTIN_THEMES {
+            let bg = rgb_to_rgba(entry.theme.bg());
+            let fg = rgb_to_rgba(entry.theme.fg());
+            let palette = cards_visual_palette(bg, fg);
+            assert_eq!(palette.fold_summary_bg[3], 1.0);
+            assert_eq!(
+                palette.fold_body_bg[3], 1.0,
+                "{}: fold_body_bg must be fully opaque",
+                entry.canonical
+            );
+            let summary_bg = composite_over(palette.fold_summary_bg, bg);
+            let summary_over_fg = composite_over(palette.fold_summary_bg, fg);
+            assert_eq!(max_rgb_delta_255(summary_bg, summary_over_fg), 0.0);
+
+            let body_over_bg = composite_over(palette.fold_body_bg, bg);
+            let body_over_fg = composite_over(palette.fold_body_bg, fg);
+            assert_eq!(
+                max_rgb_delta_255(body_over_bg, body_over_fg),
+                0.0,
+                "{}: hidden body glyphs must not bleed through fold_body_bg",
+                entry.canonical
+            );
+            assert!(
+                max_rgb_delta_255(palette.fold_body_bg, bg) > 0.0,
+                "{}: fold_body_bg must be strictly distinct from bg",
+                entry.canonical
+            );
+            assert!(
+                max_rgb_delta_255(palette.fold_body_bg, palette.fold_summary_bg) > 0.0,
+                "{}: fold_body_bg must be strictly distinct from fold_summary_bg",
+                entry.canonical
+            );
+
+            let card_surf = composite_over(palette.card_fill, bg);
+            let body_bg_cr = wcag_contrast_ratio(palette.fold_body_bg, bg);
+            let card_bg_cr = wcag_contrast_ratio(card_surf, bg);
+            let sum_bg_cr = wcag_contrast_ratio(summary_bg, bg);
+            assert!(
+                body_bg_cr > 1.0 && body_bg_cr < card_bg_cr && card_bg_cr < sum_bg_cr,
+                "{}: expected 4-step tonal hierarchy bg < fold_body_bg ({body_bg_cr:.3}) < card ({card_bg_cr:.3}) < fold_summary ({sum_bg_cr:.3})",
+                entry.canonical
+            );
+            let summary_fg = composite_over(palette.fold_summary_fg, summary_bg);
+            assert!(
+                wcag_contrast_ratio(summary_fg, summary_bg) >= 3.5,
+                "{}: fold summary text fell below 3.5:1",
+                entry.canonical
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_badge_contrast_enforces_wcag_aa_and_preserves_passing_accents() {
+        // 1) Already-AA accents stay bit-for-bit unchanged (zero visual drift on
+        //    passing dark themes and already-passing light accents).
+        for &(name, ansi_idx, label) in &[
+            ("tokyo-night", 2_usize, "success"),
+            ("tokyo-night", 1, "danger"),
+            ("catppuccin-mocha", 2, "success"),
+            ("catppuccin-mocha", 1, "danger"),
+            ("rose-pine-dawn", 2, "success"),
+        ] {
+            let theme = crate::color::theme_by_name(name)
+                .unwrap_or_else(|| panic!("missing built-in theme {name}"));
+            let palette = cards_visual_palette(rgb_to_rgba(theme.bg()), rgb_to_rgba(theme.fg()));
+            let accent = rgb_to_rgba(theme.ansi(ansi_idx));
+            assert!(
+                wcag_contrast_ratio(accent, palette.badge_chip_bg) >= 4.55,
+                "{name} {label} expected to pass WCAG AA natively"
+            );
+            assert_eq!(
+                ensure_badge_contrast(accent, palette.badge_chip_bg),
+                accent,
+                "{name} {label} must remain bit-for-bit unchanged"
+            );
+        }
+
+        // 2) Light-theme accents that fail AA natively are lifted to >= 4.5:1
+        //    while preserving hue dominance and alpha.
+        for &(name, ansi_idx, label, dominant_channel) in &[
+            ("one-light", 2_usize, "success", 1_usize),
+            ("one-light", 1, "danger", 0),
+            ("solarized-light", 2, "success", 1),
+            ("solarized-light", 1, "danger", 0),
+            ("rose-pine-dawn", 1, "danger", 0),
+        ] {
+            let theme = crate::color::theme_by_name(name)
+                .unwrap_or_else(|| panic!("missing built-in theme {name}"));
+            let palette = cards_visual_palette(rgb_to_rgba(theme.bg()), rgb_to_rgba(theme.fg()));
+            let accent = rgb_to_rgba(theme.ansi(ansi_idx));
+            let orig_cr = wcag_contrast_ratio(accent, palette.badge_chip_bg);
+            assert!(
+                orig_cr < 4.5,
+                "{name} {label} expected to start below 4.5:1, got {orig_cr:.2}"
+            );
+            let adjusted = ensure_badge_contrast(accent, palette.badge_chip_bg);
+            let new_cr = wcag_contrast_ratio(adjusted, palette.badge_chip_bg);
+            assert!(
+                new_cr >= 4.5,
+                "{name} {label} adjusted contrast {new_cr:.2} < 4.5"
+            );
+            assert_eq!(adjusted[3], accent[3]);
+            for (ch, &val) in adjusted[..3].iter().enumerate() {
+                if ch != dominant_channel {
+                    assert!(
+                        adjusted[dominant_channel] > val,
+                        "{name} {label}: dominant channel {dominant_channel} lost hue dominance in {adjusted:?}"
+                    );
+                }
+            }
+        }
+
+        // 3) Universal WCAG AA guarantee across all 60 built-in themes for both
+        //    `color::success()` (ANSI 2) and `color::danger()` (ANSI 1), including
+        //    after compositing `badge_chip_bg` over `card_fill` and 8-bit UNORM
+        //    quantization.
+        let quantize_u8 = |c: [f32; 4]| -> [f32; 4] {
+            [
+                (c[0] * 255.0).round() / 255.0,
+                (c[1] * 255.0).round() / 255.0,
+                (c[2] * 255.0).round() / 255.0,
+                c[3],
+            ]
+        };
+        for entry in crate::color::BUILTIN_THEMES {
+            let bg = rgb_to_rgba(entry.theme.bg());
+            let fg = rgb_to_rgba(entry.theme.fg());
+            let palette = cards_visual_palette(bg, fg);
+            let card_surf = composite_over(palette.card_fill, bg);
+            let chip_over_card = composite_over(palette.badge_chip_bg, card_surf);
+            for (label, ansi_idx) in [("success", 2_usize), ("danger", 1)] {
+                let accent = rgb_to_rgba(entry.theme.ansi(ansi_idx));
+                let adjusted = ensure_badge_contrast(accent, palette.badge_chip_bg);
+                assert_eq!(adjusted[3], accent[3]);
+                let cr_chip = wcag_contrast_ratio(adjusted, palette.badge_chip_bg);
+                let cr_comp = wcag_contrast_ratio(adjusted, chip_over_card);
+                let cr_u8 =
+                    wcag_contrast_ratio(quantize_u8(adjusted), quantize_u8(palette.badge_chip_bg));
+                assert!(
+                    cr_chip >= 4.5 && cr_comp >= 4.5 && cr_u8 >= 4.5,
+                    "{} {label}: WCAG AA contrast failed (chip={cr_chip:.2}, over_card={cr_comp:.2}, u8={cr_u8:.2})",
+                    entry.canonical
+                );
+                for (i, (&ai, &bi)) in accent[..3].iter().zip(&adjusted[..3]).enumerate() {
+                    for (j, (&aj, &bj)) in accent[..3].iter().zip(&adjusted[..3]).enumerate() {
+                        if ai > aj {
+                            assert!(
+                                bi > bj,
+                                "{} {label}: channel ordering {i} > {j} lost ({accent:?} -> {adjusted:?})",
+                                entry.canonical
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4) Non-finite inputs degrade safely to finite fallbacks, and extreme
+        //    synthetic low-contrast pairs still reach WCAG AA >= 4.5:1.
+        let dark_chip = [0.08, 0.09, 0.12, 0.94];
+        let light_chip = [0.92, 0.92, 0.94, 0.94];
+        for bad_accent in [
+            [f32::NAN, 0.5, 0.5, 1.0],
+            [0.5, f32::INFINITY, 0.5, 1.0],
+            [0.5, 0.5, 0.5, f32::NEG_INFINITY],
+        ] {
+            for chip in [dark_chip, light_chip] {
+                let fallback = ensure_badge_contrast(bad_accent, chip);
+                assert!(
+                    fallback.iter().all(|c| c.is_finite()),
+                    "non-finite accent produced non-finite fallback: {fallback:?}"
+                );
+                assert!(
+                    wcag_contrast_ratio(fallback, chip) >= 4.5,
+                    "fallback {fallback:?} failed WCAG AA on chip {chip:?}"
+                );
+            }
+        }
+        let bad_both = [f32::NAN, 1.5, -0.5, f32::INFINITY];
+        for bad_chip in [
+            [f32::NAN, 0.2, 0.2, 1.0],
+            [0.2, f32::INFINITY, 0.2, 1.0],
+            [0.2, 0.2, f32::NEG_INFINITY, 1.0],
+        ] {
+            let safe = ensure_badge_contrast([0.3, 0.7, 0.4, 1.0], bad_chip);
+            assert!(
+                safe.iter()
+                    .all(|c| c.is_finite() && (0.0..=1.0).contains(c)),
+                "non-finite chip_bg produced unsafe output: {safe:?}"
+            );
+            assert_eq!(safe, [0.3, 0.7, 0.4, 1.0]);
+            let sanitized = ensure_badge_contrast(bad_both, bad_chip);
+            assert_eq!(sanitized, [1.0, 1.0, 0.0, 1.0]);
+        }
+        for (accent, chip) in [
+            ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]),
+            ([1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]),
+            ([0.46, 0.46, 0.46, 1.0], [0.46, 0.46, 0.46, 1.0]),
+        ] {
+            let adjusted = ensure_badge_contrast(accent, chip);
+            assert!(adjusted.iter().all(|c| c.is_finite()));
+            assert_eq!(adjusted[3], accent[3]);
+            assert!(
+                wcag_contrast_ratio(adjusted, chip) >= 4.5,
+                "extreme pair ({accent:?}, {chip:?}) -> {adjusted:?} failed WCAG AA"
+            );
+        }
+    }
+
+    #[test]
+    fn cards_visual_palette_caret_contrast_and_badge_chip_bounds() {
+        for &name in REPRESENTATIVE_THEMES {
+            let theme = crate::color::theme_by_name(name)
+                .unwrap_or_else(|| panic!("missing built-in theme {name}"));
+            let bg = rgb_to_rgba(theme.bg());
+            let fg = rgb_to_rgba(theme.fg());
+            let palette = cards_visual_palette(bg, fg);
+            let card_surf = composite_over(palette.card_fill, bg);
+            let chip_surf = composite_over(palette.badge_chip_bg, card_surf);
+
+            assert!(palette.caret_folded_fg[3] >= palette.caret_fg[3]);
+            for (label, surf) in [("bg", bg), ("badge_chip_bg", chip_surf)] {
+                let expanded = composite_over(palette.caret_fg, surf);
+                let folded = composite_over(palette.caret_folded_fg, surf);
+                assert!(
+                    wcag_contrast_ratio(expanded, surf) >= 4.5,
+                    "{name}: expanded caret over {label} contrast {:.2} < 4.5",
+                    wcag_contrast_ratio(expanded, surf)
+                );
+                assert!(
+                    wcag_contrast_ratio(folded, surf) >= 4.5,
+                    "{name}: folded caret over {label} contrast {:.2} < 4.5",
+                    wcag_contrast_ratio(folded, surf)
+                );
+            }
+        }
+
+        // Chip geometry across badged ("▾ ✓ 820ms") and badgeless ("▸") prompt rows,
+        // fractional HiDPI paddings, and wide/tight/ultra-narrow surfaces.
+        let paddings = [0.0_f32, 1.5, 4.0, 9.9, 10.4, 12.0, 16.0, 24.0];
+        let cell_dims = [(8.0_f32, 16.0_f32), (10.0, 20.0), (11.5, 23.0)];
+        let labels = ["\u{25BE} \u{2713} 820ms", "\u{25B8}"];
+
+        for &pad_left in &paddings {
+            for &(cell_w, cell_h) in &cell_dims {
+                let y = 40.0 + cell_h;
+                for label in labels {
+                    let text_w = label.chars().count() as f32 * cell_w;
+                    let surfaces = [
+                        (80.0 * cell_w, pad_left + 80.0 * cell_w + pad_left),
+                        (20.0 * cell_w, pad_left + 20.0 * cell_w),
+                        (4.0 * cell_w, pad_left + 30.0),
+                    ];
+                    for (grid_w, surface_w) in surfaces {
+                        let bx = command_block_badge_x(pad_left, grid_w, surface_w, text_w, cell_w);
+                        let (cx, cy, cw_chip, ch_chip) = command_block_badge_chip_rect(
+                            bx, y, text_w, cell_w, cell_h, pad_left, surface_w,
+                        );
+                        assert!(
+                            cx >= pad_left,
+                            "chip x ({cx}) crossed left of pad_left ({pad_left}) for {label:?}"
+                        );
+                        assert!(
+                            cx + cw_chip <= surface_w + 1e-4,
+                            "chip right ({}) exceeded surface_w ({surface_w}) for {label:?}",
+                            cx + cw_chip
+                        );
+                        assert!(cy >= y && cy + ch_chip <= y + cell_h && ch_chip > 0.0);
+                        if surface_w >= pad_left + text_w {
+                            assert!(
+                                cx <= bx + 1e-4 && cx + cw_chip >= bx + text_w - 1e-4,
+                                "chip [{cx}, {}] failed to enclose text [{bx}, {}] for {label:?}",
+                                cx + cw_chip,
+                                bx + text_w
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Degenerate zero-size / inverted / NaN inputs degrade safely to zero-size rects.
+        assert_eq!(
+            command_block_badge_chip_rect(10.0, 40.0, 0.0, 10.0, 20.0, 10.0, 400.0).2,
+            0.0
+        );
+        assert_eq!(
+            command_block_badge_chip_rect(10.0, 40.0, 40.0, 10.0, 20.0, 20.0, 10.0).2,
+            0.0
+        );
+        assert_eq!(
+            command_block_badge_chip_rect(f32::NAN, 40.0, 40.0, 10.0, 20.0, 10.0, 400.0),
+            (0.0, 0.0, 0.0, 0.0)
+        );
     }
 }

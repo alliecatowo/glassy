@@ -19,6 +19,7 @@ shipped.
 
 ### Fixed
 
+- **Command-block Cards contrast and folding.** Card and fold-bar colors are derived from the theme, folded output is concealed, exit badges meet WCAG AA contrast, and selecting a folded block from the gutter unfolds it.
 - **Unicode links.** Plain-text URL/path detection now handles wide CJK and emoji cells and combining marks, and links may contain non-ASCII characters. Text starting with `//` is no longer treated as a file link.
 
 ## [0.7.0] - 2026-12-18
