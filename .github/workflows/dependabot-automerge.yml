@@ -3,10 +3,10 @@ name: Dependabot auto-merge
 # Merges patch and minor Dependabot updates once CI passes AND a human with write
 # access has approved the exact head commit. Major updates are only labelled.
 #
-# Repository policy blocks pull_request_target, so both triggers here run this
-# file from the default branch: workflow_run fires when CI finishes, and the
-# schedule picks up approvals submitted after that. Nothing checks out, builds or
-# downloads anything from a PR: every decision is made from the GitHub API.
+# Repository policy blocks pull_request_target. A schedule runs this file from the
+# default branch with a write token, and nothing checks out, builds or downloads
+# anything from a PR: every decision is made from the GitHub API. Approval comes
+# after CI, so polling is what picks it up.
 #
 # This job never approves. The `standard-review` ruleset lets github-actions[bot]
 # bypass it, so GitHub would not enforce the review on this token's behalf: the
@@ -14,9 +14,6 @@ name: Dependabot auto-merge
 # and pinned to the evaluated SHA (never `--auto`, which stays armed for later
 # revisions).
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
   schedule:
     - cron: "17 * * * *"
 
@@ -29,12 +26,6 @@ concurrency:
 jobs:
   dependabot:
     runs-on: ubuntu-latest
-    if: >-
-      github.event_name == 'schedule' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      startsWith(github.event.workflow_run.head_branch, 'dependabot/'))
     permissions:
       checks: read
       contents: write # merge
@@ -142,8 +133,6 @@ jobs:
             echo "PR #$number: merged $sha"
           }
 
-          # Every run looks at every open Dependabot PR at its current head:
-          # concurrency drops superseded pending runs, so none may own a PR.
           numbers=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
             --jq ".[] | select(.user.id == $DEPENDABOT_ID) | .number")
 
