@@ -28,6 +28,10 @@ env:
   CARGO_TERM_COLOR: always
   # Shared binary name.
   BIN: glassy
+  # Exact versions of the release tools. Each is part of its cache key below.
+  CARGO_DEB_VERSION: "3.8.0"
+  CARGO_GENERATE_RPM_VERSION: "0.21.1"
+  CROSS_VERSION: "0.2.5"
 
 # Least privilege: every job gets a read-only token; the few that push (release
 # publish, packaging commits, gh-pages) re-grant `contents: write` themselves.
@@ -42,8 +46,8 @@ concurrency:
 
 # ---------------------------------------------------------------------------
 # Build matrix — Linux x86_64 and macOS (both arches) are required and gate
-# `publish`; aarch64 cross-compiled via cross (verified green, but still
-# outside publish's gate — see Cross.toml for its one extra system dep). No
+# `publish`; aarch64 cross-compiled via cross (publish waits for it, but its
+# failure does not block — see Cross.toml for its one extra system dep). No
 # Windows build: it isn't a supported target yet (no Vulkan/GPU backend or
 # packaging story worked out), so it isn't scaffolded here at all rather than
 # sitting as a permanently-red TODO job.
@@ -153,11 +157,23 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
 
-      - name: Install cargo-deb
-        run: cargo install cargo-deb --version 3.8.0 --locked
+      # Own install root and cache key: rust-cache's key follows Cargo.lock,
+      # which every release bumps, so it would not keep these.
+      - name: Cache release tools
+        id: tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.release-tools
+          key: release-tools-${{ runner.os }}-${{ runner.arch }}-deb-${{ env.CARGO_DEB_VERSION }}-rpm-${{ env.CARGO_GENERATE_RPM_VERSION }}
 
-      - name: Install cargo-generate-rpm
-        run: cargo install cargo-generate-rpm --locked
+      - name: Install cargo-deb and cargo-generate-rpm
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: |
+          cargo install --root "$HOME/.release-tools" cargo-deb --version "$CARGO_DEB_VERSION" --locked
+          cargo install --root "$HOME/.release-tools" cargo-generate-rpm --version "$CARGO_GENERATE_RPM_VERSION" --locked
+
+      - name: Add release tools to PATH
+        run: echo "$HOME/.release-tools/bin" >> "$GITHUB_PATH"
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -194,16 +210,18 @@ jobs:
           path: dist/
 
   # -------------------------------------------------------------------------
-  # Linux aarch64 (cross-compiled). Verified green locally (see Cross.toml) —
-  # still not in `publish`'s `needs`/`if` gate though, so a regression here
-  # surfaces as a red job in the Actions UI without blocking the release
-  # (unlike Linux x86_64 / macOS, which do gate publish).
+  # Linux aarch64 (cross-compiled). Verified green locally (see Cross.toml).
+  # `publish` waits for this job so its binary makes the release, but does not
+  # require it to succeed: a regression here surfaces as a red job in the
+  # Actions UI without blocking the release (unlike Linux x86_64 / macOS).
   # -------------------------------------------------------------------------
   build-linux-aarch64:
     name: Build — Linux aarch64
     needs: [resolve-version]
     if: github.ref != 'refs/heads/main' || github.event_name != 'push' || needs.resolve-version.outputs.is_new == 'true'
     runs-on: ubuntu-latest
+    # `publish` waits on this job, so bound how long a hung build can delay it.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
@@ -211,8 +229,19 @@ jobs:
         id: meta
         run: echo "version=${{ needs.resolve-version.outputs.version }}" >> "$GITHUB_OUTPUT"
 
+      - name: Cache cross
+        id: tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.release-tools
+          key: release-tools-${{ runner.os }}-${{ runner.arch }}-cross-${{ env.CROSS_VERSION }}
+
       - name: Install cross
-        run: cargo install cross --version 0.2.5 --locked
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: cargo install --root "$HOME/.release-tools" cross --version "$CROSS_VERSION" --locked
+
+      - name: Add release tools to PATH
+        run: echo "$HOME/.release-tools/bin" >> "$GITHUB_PATH"
 
       - name: Install system dependencies (host tools only)
         run: |
@@ -483,24 +512,27 @@ jobs:
   # Publish GitHub Release — runs after all builds. Linux x86_64 AND macOS
   # (both matrix legs) are required — macOS is a first-class target, not a
   # best-effort extra, so a broken mac build blocks the release instead of
-  # silently shipping without mac assets. Only linux-aarch64 is optional
-  # (if it passed).
+  # silently shipping without mac assets. Only linux-aarch64 is optional: it
+  # is in `needs` so publish waits for it, and ships it if it passed.
   # -------------------------------------------------------------------------
   publish:
     name: Publish GitHub Release
-    needs: [resolve-version, ci, build-linux-x86_64, build-macos]
+    needs: [resolve-version, ci, build-linux-x86_64, build-linux-aarch64, build-macos]
     # Publish only when (a) Linux x86_64 built, (b) macOS built (both arches —
     # a matrix job's result is 'failure' if any leg failed), and (c) this
     # version is NEW — i.e. no tag/release already exists for it. The is_new
     # guard is what makes the main-push trigger safe: a re-merge or an
     # unrelated push to main where Cargo.toml's version was already released
     # becomes a no-op here. Only the optional aarch64 build job may fail
-    # without blocking the release.
+    # without blocking the release: `!cancelled()` replaces the implicit
+    # success() check and its result is deliberately not tested. (`!cancelled()`
+    # rather than `always()`, so cancelling a run while that job is still
+    # building does not publish anyway.)
     # A plain workflow_dispatch is a BUILD-ONLY TEST (publish=false default) and
     # skips this job — which gates the whole publish chain (homebrew/aur/dnf/apt
     # all `needs: publish`). Tag/main pushes always publish; a dispatch publishes
     # only when explicitly requested with publish=true.
-    if: always() && needs.ci.result == 'success' && needs.build-linux-x86_64.result == 'success' && needs.build-macos.result == 'success' && needs.resolve-version.outputs.is_new == 'true' && (github.event_name != 'workflow_dispatch' || github.event.inputs.publish == 'true')
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.build-linux-x86_64.result == 'success' && needs.build-macos.result == 'success' && needs.resolve-version.outputs.is_new == 'true' && (github.event_name != 'workflow_dispatch' || github.event.inputs.publish == 'true') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write  # create the GitHub Release and upload assets
@@ -521,12 +553,22 @@ jobs:
           path: artifacts
 
       - name: Merge artifacts + regenerate SHA256SUMS
+        env:
+          ARM_RESULT: ${{ needs.build-linux-aarch64.result }}
         run: |
           mkdir -p release
           # Flatten all artifact subdirs into release/, skipping directories.
           find artifacts -type f ! -name 'SHA256SUMS' -exec cp {} release/ \;
           cd release
           sha256sum * > SHA256SUMS
+          if [[ "$ARM_RESULT" == success ]]; then
+            grep -q "  ${BIN}-aarch64-linux$" SHA256SUMS || {
+              echo "::error::aarch64 build succeeded but its binary is missing from the release" >&2
+              exit 1
+            }
+          else
+            echo "::warning::aarch64 build result: ${ARM_RESULT}; releasing without ${BIN}-aarch64-linux"
+          fi
 
       # Pull this version's own section out of CHANGELOG.md (between its
       # `## [x.y.z] - ...` header and the next `## [` header) so the release
