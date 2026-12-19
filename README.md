@@ -220,7 +220,11 @@ brew install --HEAD alliecatowo/tap/glassy   # bleeding edge: build from main (r
 curl -fsSL https://raw.githubusercontent.com/alliecatowo/glassy/main/scripts/install.sh | bash
 ```
 
-Make sure `~/.local/bin` is on your `PATH`. The script prints a reminder if it isn't. To install system-wide: `INSTALL_DIR=/usr/local/bin curl … | bash` (requires sudo for that directory).
+Make sure `~/.local/bin` is on your `PATH`. The script prints a reminder if it isn't. To install system-wide, set `INSTALL_DIR` on the `bash` side of the pipe, so that the script sees it (`sudo` is needed to write to that directory):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alliecatowo/glassy/main/scripts/install.sh | sudo INSTALL_DIR=/usr/local/bin bash
+```
 
 **Fedora / RHEL / openSUSE — dnf repo** *(GPG-signed; gets updates via `dnf upgrade`)*
 

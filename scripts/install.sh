@@ -7,7 +7,8 @@
 # Usage (the canonical one-liner):
 #   curl -fsSL https://raw.githubusercontent.com/alliecatowo/glassy/main/scripts/install.sh | bash
 #
-# Environment overrides:
+# Environment overrides (set them on bash's side of the pipe, not curl's:
+# `curl … | INSTALL_DIR=/some/dir bash`):
 #   INSTALL_DIR   — absolute path for the binary (default: auto-detect)
 #   GLASSY_TAG    — specific release tag, e.g. v0.2.0 (default: latest)
 #   GLASSY_DOWNLOAD_BASE_URL — override release download directory URL (e.g. mirror or local file:// fixture)

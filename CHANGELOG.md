@@ -17,6 +17,10 @@ shipped.
 
 ## [Unreleased]
 
+### Fixed
+
+- **System-wide install command.** The README now sets `INSTALL_DIR` where `install.sh` can see it; the old command set it for `curl`, so the binary still went to the default directory.
+
 ## [0.7.2] - 2026-12-18
 
 ### Fixed

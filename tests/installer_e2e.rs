@@ -234,6 +234,66 @@ fn installer_custom_dir_with_spaces_star_prefix_crlf_and_path_suppression() {
     assert!(!stdout2.contains("is not on your PATH"));
 }
 
+/// Runs the README's `INSTALL_DIR` one-liner itself (issue #100): an assignment
+/// on `curl`'s side of the pipe never reaches the script.
+#[test]
+fn readme_install_dir_override_reaches_the_piped_script() {
+    let sb = InstallerSandbox::new("readme-pipe");
+    let (asset, sha) = sb.write_asset("glassy-fixture piped");
+    sb.write_sums(&format!("{sha}  {asset}\n"));
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = std::fs::read_to_string(manifest.join("README.md")).expect("read README.md");
+    let documented = readme
+        .lines()
+        .find(|line| line.starts_with("curl ") && line.contains("INSTALL_DIR="))
+        .expect("README documents an INSTALL_DIR one-liner");
+
+    // Swap the download for the local script, drop `sudo`, and redirect the
+    // system directory into the sandbox. Paths go through env vars for quoting.
+    let fetch =
+        "curl -fsSL https://raw.githubusercontent.com/alliecatowo/glassy/main/scripts/install.sh";
+    assert!(
+        documented.contains(fetch),
+        "unexpected command: {documented}"
+    );
+    assert!(
+        documented.contains("INSTALL_DIR=/usr/local/bin "),
+        "unexpected command: {documented}"
+    );
+    let command = documented
+        .replace(fetch, "cat \"$SCRIPT\"")
+        .replace("sudo ", "")
+        .replace("INSTALL_DIR=/usr/local/bin", "INSTALL_DIR=\"$DEST\"");
+
+    let dest = sb.root.join("system bin");
+    let out = Command::new("sh")
+        .args(["-c", &command])
+        .env("HOME", &sb.home)
+        .env("SCRIPT", manifest.join("scripts/install.sh"))
+        .env("DEST", &dest)
+        .env("GLASSY_TAG", "v0.6.2-fixture")
+        .env(
+            "GLASSY_DOWNLOAD_BASE_URL",
+            format!("file://{}/", sb.fixture.display()),
+        )
+        .env_remove("INSTALL_DIR")
+        .env_remove("NO_MODIFY_PATH")
+        .env_remove("GLASSY_INSECURE")
+        .output()
+        .expect("run documented command");
+    assert!(
+        out.status.success(),
+        "documented command failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(run_stub(&dest.join("glassy")), "glassy-fixture piped");
+    assert!(
+        !sb.home.join(".local/bin/glassy").exists(),
+        "override ignored: installed to the default directory"
+    );
+}
+
 #[test]
 fn installer_refuses_checksum_mismatch_even_with_insecure_and_preserves_prior_binary() {
     let sb = InstallerSandbox::new("mismatch");
