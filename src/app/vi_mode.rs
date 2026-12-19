@@ -441,7 +441,7 @@ mod tests {
         for _ in 0..4 {
             t.vi_motion(ViMotion::Right);
         }
-        let copied = t.selection_to_string().unwrap_or_default();
+        let copied = crate::app::selection::selection_to_string_safe(&t).unwrap_or_default();
         assert_eq!(copied, "hello");
     }
 
@@ -467,7 +467,7 @@ mod tests {
         let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
         sel.update(end, Side::Right);
         t.selection = Some(sel);
-        let copied = t.selection_to_string().unwrap_or_default();
+        let copied = crate::app::selection::selection_to_string_safe(&t).unwrap_or_default();
         assert_eq!(copied, "hi", "trailing pad must be trimmed");
     }
 
@@ -488,7 +488,7 @@ mod tests {
         let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
         sel.update(end, Side::Right);
         t.selection = Some(sel);
-        let copied = t.selection_to_string().unwrap_or_default();
+        let copied = crate::app::selection::selection_to_string_safe(&t).unwrap_or_default();
         assert_eq!(
             copied, "abcdefg",
             "soft-wrapped rows must join into one line"
@@ -505,7 +505,7 @@ mod tests {
         let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
         sel.update(end, Side::Right);
         t.selection = Some(sel);
-        let copied = t.selection_to_string().unwrap_or_default();
+        let copied = crate::app::selection::selection_to_string_safe(&t).unwrap_or_default();
         assert_eq!(copied, "ab\ncd", "real line-feeds keep their newline");
     }
 
@@ -520,7 +520,7 @@ mod tests {
         let mut sel = Selection::new(SelectionType::Block, start, Side::Left);
         sel.update(end, Side::Right);
         t.selection = Some(sel);
-        let copied = t.selection_to_string().unwrap_or_default();
+        let copied = crate::app::selection::selection_to_string_safe(&t).unwrap_or_default();
         // Columns 1..=3 of each row → "bcd" and "BCD", each on its own line.
         assert_eq!(copied, "bcd\nBCD");
     }

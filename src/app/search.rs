@@ -65,7 +65,7 @@ impl App {
             if let Some(sel) = self
                 .pty
                 .as_ref()
-                .and_then(|p| p.term.lock().selection_to_string())
+                .and_then(|p| crate::app::selection::selection_to_string_safe(&p.term.lock()))
                 && !sel.is_empty()
                 && !sel.contains('\n')
             {

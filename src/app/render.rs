@@ -274,7 +274,7 @@ impl App {
         let has_selection_for_menu = self
             .pty
             .as_ref()
-            .and_then(|p| p.term.lock().selection_to_string())
+            .and_then(|p| crate::app::selection::selection_to_string_safe(&p.term.lock()))
             .map(|s| !s.is_empty())
             .unwrap_or(false);
         let menu_snapshot = if self.menu_open {

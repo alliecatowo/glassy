@@ -450,8 +450,7 @@ impl App {
                 let mode = *t.mode();
                 let disp = t.grid().display_offset() as i32;
                 let hist = t.grid().history_size();
-                let sel = t
-                    .selection_to_string()
+                let sel = crate::app::selection::selection_to_string_safe(&t)
                     .map(|s| s.chars().count())
                     .unwrap_or(0);
                 (mode, disp, hist, sel)
