@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>glassy apt repository</title>
+<style>
+body{margin:0 auto;max-width:44rem;padding:2rem 1rem;background:#191724;color:#e0def4;font:16px/1.65 system-ui,sans-serif}
+a{color:#9ccfd8}
+pre{overflow-x:auto;padding:1rem;border-radius:8px;background:#26233a}
+</style>
+</head>
+<body>
+<h1>glassy apt repository</h1>
+<p>This is the package repository for Debian and Ubuntu. Add it, then install glassy:</p>
+<pre>sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://alliecatowo.github.io/glassy/deb/glassy-archive-keyring.asc | sudo tee /etc/apt/keyrings/glassy.asc &gt;/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/glassy.asc] https://alliecatowo.github.io/glassy/deb/ ./" | sudo tee /etc/apt/sources.list.d/glassy.list &gt;/dev/null
+sudo apt update &amp;&amp; sudo apt install glassy</pre>
+<p><a href="../">Back to the glassy home page</a></p>
+</body>
+</html>
