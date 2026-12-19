@@ -23,7 +23,13 @@ pub(crate) fn key_to_text_parts(key: &Key) -> (Option<String>, Option<String>) {
             };
             (Some(name.to_string()), None)
         }
-        Key::Character(s) => (None, Some(s.to_string())),
+        Key::Character(s) => {
+            if s.is_empty() || s.chars().all(char::is_control) {
+                (None, None)
+            } else {
+                (None, Some(s.to_string()))
+            }
+        }
         _ => (None, None),
     }
 }
@@ -74,6 +80,8 @@ impl App {
     /// Forces a full rebuild so the glass panel composites over freshly-painted
     /// terminal rows (the `push_overlay_px` invariant).
     pub(crate) fn open_settings(&mut self) {
+        self.dismiss_conflicting_overlays_for_settings();
+        self.cancel_ime_composition(None);
         self.settings_open = true;
         self.set_settings_drop(gui::SettingsDrop::None);
         self.settings_saved = false;
@@ -157,6 +165,9 @@ impl App {
             .unwrap_or(0);
         let n = order.len() as i32;
         let next = (cur as i32 + dir).rem_euclid(n) as usize;
+        if self.gui_focused != Some(order[next]) {
+            self.cancel_ime_composition(None);
+        }
         self.gui_focused = Some(order[next]);
         self.settings_saved = false;
     }
@@ -165,6 +176,11 @@ impl App {
     /// move focus, Left/Right (and -/+) adjust the focused control, Enter saves,
     /// and Esc (handled by the caller) closes. Other keys are consumed.
     pub(crate) fn handle_settings_key(&mut self, key: Key, event_loop: &ActiveEventLoop) {
+        // Modified chords (Ctrl+Space IME switcher, Cmd+-/=, Option+...) must
+        // never accidentally activate or adjust Settings controls.
+        if self.mods.control_key() || self.mods.alt_key() || self.mods.super_key() {
+            return;
+        }
         let shift = self.mods.shift_key();
         match key {
             Key::Named(NamedKey::Tab) => self.settings_move_focus(if shift { -1 } else { 1 }),

@@ -24,12 +24,19 @@ use winit::dpi::PhysicalSize;
 use winit::keyboard::{Key, ModifiersState, NamedKey, SmolStr};
 
 use glassy::app::{
-    App, CommandBlocksMode, build_grapheme, chord_from_event, collect_display_row,
-    command_blocks_chrome_enabled, scan_plain_links, selection_to_html,
+    ActiveOverlay, App, CommandBlocksMode, ImeCommitRoute, ImePreeditRoute, MAC_MENU_SHORTCUTS,
+    MenuRoute, OverlayEditAction, OverlayTextTarget, apply_overlay_edit_action, build_grapheme,
+    cancel_ime_on_escape, cancel_preedit, chord_from_event, collect_display_row,
+    command_blocks_chrome_enabled, on_preedit, route_ime_commit, route_ime_preedit,
+    route_menu_action, route_menu_cut, scan_plain_links, selection_to_html,
 };
 use glassy::config::keymap::{default_keymap, parse_chord};
 use glassy::config::{KeyAction, Platform, parse_settings_str};
-use glassy::input::{KittyFlags, ModifyOtherKeys, encode_key_parts};
+use glassy::gui::{ClipReq, TextEdit, apply_text_action, map_text_key_with_mods};
+use glassy::input::{
+    KittyFlags, MacosOptionAsAlt, ModifyOtherKeys, OptionKeyContext, encode_key_parts,
+    encode_key_parts_with_option,
+};
 use glassy::pty::scan::{
     clears_screen, scan_has_blink_sgr, scan_modify_other_keys, scan_sgr_pixel_1016, scan_sync_2026,
     scan_sync_2026_state,
@@ -1858,4 +1865,421 @@ fn stability_headless_wgpu_metal_device_and_shader_validation() {
         label: Some("reliability-shader-check"),
         source: wgpu::ShaderSource::Wgsl(shader_src.into()),
     });
+}
+
+#[test]
+fn macos_option_as_alt_preserves_composed_input_and_encodes_meta_through_pty() {
+    let env = IsolatedEnv::new("option-as-alt");
+    let kitty_l1 = KittyFlags {
+        disambiguate: true,
+        ..Default::default()
+    };
+
+    // Realistic sequence of macOS keystrokes combining:
+    //  1) macos_option_as_alt=none: Option+b -> `∫`, Option+8 -> `{` (Kitty L1),
+    //     dead Option+e -> None then `é`, real winit Option+Space (`text=" "`,
+    //     `text_with_all_modifiers="\u{00a0}"`) -> NBSP `\xc2\xa0`
+    //  2) macos_option_as_alt=left: Left Option+b -> `\x1bb`, Right Option+3 -> `£`,
+    //     Left Option+b (Kitty L1) -> `\x1b[98;3u`
+    //  3) Ctrl+Option+a under `none` -> `\x1b\x01`, Named Option+ArrowLeft -> `\x1bb`
+    //  4) Unbound Cmd+Enter / Cmd+k in legacy mode -> None (zero bytes leaked!)
+    let mut payload = Vec::new();
+    let seqs = [
+        encode_key_parts_with_option(
+            &Key::Character("∫".into()),
+            Some(&Key::Character("b".into())),
+            Some("∫"),
+            Some("∫"),
+            true,
+            false,
+            ModifiersState::ALT,
+            OptionKeyContext::macos(MacosOptionAsAlt::None, true, false),
+            KittyFlags::default(),
+            false,
+            ModifyOtherKeys::Reset,
+        )
+        .expect("composed integral"),
+        encode_key_parts_with_option(
+            &Key::Character("{".into()),
+            Some(&Key::Character("8".into())),
+            Some("{"),
+            Some("{"),
+            true,
+            false,
+            ModifiersState::ALT,
+            OptionKeyContext::macos(MacosOptionAsAlt::None, false, true),
+            kitty_l1,
+            false,
+            ModifyOtherKeys::Reset,
+        )
+        .expect("composed brace under kitty L1"),
+        encode_key_parts_with_option(
+            &Key::Character("é".into()),
+            Some(&Key::Character("e".into())),
+            Some("é"),
+            Some("é"),
+            true,
+            false,
+            ModifiersState::empty(),
+            OptionKeyContext::macos(MacosOptionAsAlt::None, false, false),
+            KittyFlags::default(),
+            false,
+            ModifyOtherKeys::Reset,
+        )
+        .expect("dead-key resolved acute e"),
+        encode_key_parts_with_option(
+            &Key::Named(NamedKey::Space),
+            Some(&Key::Named(NamedKey::Space)),
+            Some(" "),
+            Some("\u{00a0}"),
+            true,
+            false,
+            ModifiersState::ALT,
+            OptionKeyContext::macos(MacosOptionAsAlt::None, true, false),
+            KittyFlags::default(),
+            false,
+            ModifyOtherKeys::Reset,
+        )
+        .expect("real winit Option+Space NBSP"),
+        encode_key_parts_with_option(
+            &Key::Character("b".into()),
+            Some(&Key::Character("b".into())),
+            Some("b"),
+            Some("b"),
+            true,
+            false,
+            ModifiersState::ALT,
+            OptionKeyContext::macos(MacosOptionAsAlt::OnlyLeft, true, false),
+            KittyFlags::default(),
+            false,
+            ModifyOtherKeys::Reset,
+        )
+        .expect("left option as alt"),
+        encode_key_parts_with_option(
+            &Key::Character("£".into()),
+            Some(&Key::Character("3".into())),
+            Some("£"),
+            Some("£"),
+            true,
+            false,
+            ModifiersState::ALT,
+            OptionKeyContext::macos(MacosOptionAsAlt::OnlyLeft, false, true),
+            KittyFlags::default(),
+            false,
+            ModifyOtherKeys::Reset,
+        )
+        .expect("right option composed pound"),
+        encode_key_parts_with_option(
+            &Key::Character("b".into()),
+            Some(&Key::Character("b".into())),
+            Some("b"),
+            Some("b"),
+            true,
+            false,
+            ModifiersState::ALT,
+            OptionKeyContext::macos(MacosOptionAsAlt::OnlyLeft, true, false),
+            kitty_l1,
+            false,
+            ModifyOtherKeys::Reset,
+        )
+        .expect("left option kitty CSI-u"),
+        encode_key_parts_with_option(
+            &Key::Character("å".into()),
+            Some(&Key::Character("a".into())),
+            Some("å"),
+            Some("å"),
+            true,
+            false,
+            ModifiersState::CONTROL | ModifiersState::ALT,
+            OptionKeyContext::macos(MacosOptionAsAlt::None, true, false),
+            KittyFlags::default(),
+            false,
+            ModifyOtherKeys::Reset,
+        )
+        .expect("Ctrl+Option+a preserves Alt even when macos_option_as_alt=none"),
+        encode_key_parts_with_option(
+            &Key::Named(NamedKey::ArrowLeft),
+            None,
+            None,
+            None,
+            true,
+            false,
+            ModifiersState::ALT,
+            OptionKeyContext::macos(MacosOptionAsAlt::None, true, false),
+            KittyFlags::default(),
+            false,
+            ModifyOtherKeys::Reset,
+        )
+        .expect("named Option+Left word jump"),
+    ];
+    assert_eq!(
+        encode_key_parts_with_option(
+            &Key::Dead(Some('´')),
+            Some(&Key::Character("e".into())),
+            None,
+            None,
+            true,
+            false,
+            ModifiersState::ALT,
+            OptionKeyContext::macos(MacosOptionAsAlt::None, true, false),
+            KittyFlags::default(),
+            false,
+            ModifyOtherKeys::Reset,
+        ),
+        None,
+        "dead key with Option-as-Alt disabled must emit zero bytes"
+    );
+    assert_eq!(
+        encode_key_parts_with_option(
+            &Key::Named(NamedKey::Enter),
+            None,
+            None,
+            None,
+            true,
+            false,
+            ModifiersState::SUPER,
+            OptionKeyContext::macos(MacosOptionAsAlt::Both, false, false),
+            KittyFlags::default(),
+            false,
+            ModifyOtherKeys::Reset,
+        ),
+        None,
+        "unbound Cmd+Enter must never leak CR into PTY in legacy mode"
+    );
+    assert_eq!(
+        encode_key_parts_with_option(
+            &Key::Character("k".into()),
+            Some(&Key::Character("k".into())),
+            Some("k"),
+            Some("k"),
+            true,
+            false,
+            ModifiersState::SUPER,
+            OptionKeyContext::macos(MacosOptionAsAlt::Both, false, false),
+            KittyFlags::default(),
+            false,
+            ModifyOtherKeys::Reset,
+        ),
+        None,
+        "unbound Cmd+k must never leak literal k into PTY in legacy mode"
+    );
+    for s in seqs {
+        payload.extend_from_slice(&s);
+    }
+
+    let expected_bytes = [
+        "∫".as_bytes(),
+        b"{",
+        "é".as_bytes(),
+        "\u{00a0}".as_bytes(),
+        b"\x1bb",
+        "£".as_bytes(),
+        b"\x1b[98;3u",
+        b"\x1b\x01",
+        b"\x1bb",
+    ]
+    .concat();
+    assert_eq!(payload, expected_bytes);
+
+    let expected_hex: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+    let script = format!(
+        "stty raw -echo; printf 'OPTREADY\\n'; dd bs=1 count={} 2>/dev/null | od -An -tx1 | tr -d ' \\n'; printf '\\nOPTDONE\\n'",
+        payload.len()
+    );
+    let mut sess = SyntheticPty::spawn(
+        &env,
+        "/bin/sh",
+        &["-c", &script],
+        120,
+        24,
+        200,
+        "",
+        None,
+        HashMap::new(),
+    );
+    assert!(sess.wait_for_text("OPTREADY", Duration::from_secs(5)));
+    sess.pty.write(payload);
+    assert!(
+        sess.wait_for_text("OPTDONE", Duration::from_secs(5)),
+        "timed out waiting for Option-as-Alt PTY echo:\n{}",
+        sess.screen_text()
+    );
+    let compact: String = sess
+        .screen_text()
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+    assert!(
+        compact.contains(&expected_hex),
+        "Option-as-Alt PTY hex mismatch!\nexpected: {expected_hex}\nscreen:\n{}",
+        sess.screen_text()
+    );
+    assert!(sess.wait_for_exit(Duration::from_secs(5)));
+}
+
+#[test]
+fn ime_cancel_overlay_routing_and_appkit_menu_shortcuts_integration() {
+    // 1) AppKit menu key equivalents must never conflict with macOS default keymap.
+    let mac = default_keymap(Platform::Mac);
+    assert!(MAC_MENU_SHORTCUTS.contains(&("{", KeyAction::MoveTabLeft)));
+    assert!(MAC_MENU_SHORTCUTS.contains(&("}", KeyAction::MoveTabRight)));
+    assert_eq!(
+        mac.get(&parse_chord("cmd+shift++").unwrap()),
+        Some(&KeyAction::FontIncrease)
+    );
+
+    // 2) Active IME preedit in terminal: Escape cancels cleanly with 0 PTY bytes,
+    //    and normal typing resumes immediately after.
+    let mut preedit = on_preedit("´".to_string(), Some((0, 2)));
+    assert!(preedit.is_some());
+    assert!(cancel_ime_on_escape(&mut preedit));
+    assert!(preedit.is_none());
+    assert!(!cancel_ime_on_escape(&mut preedit));
+
+    // 3) Active IME preedit in Search / TabRename / Settings text field:
+    //    - Preedit routes to the text overlay (not suppressed)
+    //    - Cancel via Escape or empty preedit leaves the existing buffer intact
+    //    - Subsequent Cut/Copy/Paste/SelectAll & Option word-editing work cleanly
+    for (overlay, target) in [
+        (ActiveOverlay::Search, OverlayTextTarget::Search),
+        (ActiveOverlay::Palette, OverlayTextTarget::Palette),
+        (ActiveOverlay::TabRename, OverlayTextTarget::TabRename),
+        (
+            ActiveOverlay::Settings {
+                has_text_field: true,
+            },
+            OverlayTextTarget::SettingsField,
+        ),
+    ] {
+        assert_eq!(
+            route_ime_preedit(overlay),
+            ImePreeditRoute::OverlayText(target)
+        );
+        assert_eq!(
+            route_ime_commit(overlay),
+            ImeCommitRoute::OverlayText(target)
+        );
+        assert_eq!(
+            route_menu_cut(overlay),
+            MenuRoute::OverlayEdit(target, OverlayEditAction::Cut)
+        );
+        assert_eq!(
+            route_menu_action(KeyAction::ClosePane, overlay),
+            MenuRoute::Suppress
+        );
+
+        let mut edit = TextEdit::new("alpha beta");
+        let mut slot = on_preedit("nihao".to_string(), Some((0, 5)));
+        assert!(cancel_ime_on_escape(&mut slot));
+        assert!(slot.is_none());
+        assert_eq!(edit.text(), "alpha beta");
+
+        // Option+Backspace deletes one word ("beta"); Option+Space inserts NBSP.
+        let del_word = map_text_key_with_mods(
+            Some("backspace"),
+            None,
+            None,
+            false,
+            true,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(apply_text_action(&mut edit, del_word, None).changed);
+        assert_eq!(edit.text(), "alpha ");
+
+        let nbsp = map_text_key_with_mods(
+            Some("space"),
+            Some(" "),
+            Some("\u{00a0}"),
+            false,
+            true,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(apply_text_action(&mut edit, nbsp, None).changed);
+        assert_eq!(edit.text(), "alpha \u{00a0}");
+
+        // SelectAll + Cut via AppKit menu edit helper extracts full text cleanly.
+        apply_overlay_edit_action(&mut edit, OverlayEditAction::SelectAll, None);
+        let cut_res = apply_overlay_edit_action(&mut edit, OverlayEditAction::Cut, None);
+        assert_eq!(cut_res.clip, ClipReq::Cut("alpha \u{00a0}".to_string()));
+        assert_eq!(edit.text(), "");
+    }
+
+    // 4) Non-text modals suppress BOTH IME preedit and IME commit, and
+    //    cancel_preedit clears any lingering preedit on overlay/tab transitions.
+    let mut transition_slot = on_preedit("か".to_string(), Some((0, 3)));
+    assert!(cancel_preedit(&mut transition_slot));
+    assert!(transition_slot.is_none());
+    for modal in [
+        ActiveOverlay::ConfirmClose,
+        ActiveOverlay::Help,
+        ActiveOverlay::Hints,
+        ActiveOverlay::ViMode,
+        ActiveOverlay::Settings {
+            has_text_field: false,
+        },
+    ] {
+        assert_eq!(route_ime_preedit(modal), ImePreeditRoute::Suppress);
+        assert_eq!(route_ime_commit(modal), ImeCommitRoute::Suppress);
+        assert_eq!(route_menu_cut(modal), MenuRoute::Suppress);
+    }
+}
+
+#[test]
+fn set_default_cursor_preserves_scrollback_cap_and_kitty_keyboard_protocol() {
+    // Regression test for the bug where word_separator updates passed current
+    // `history_size()` (0 on a fresh pane!) as `scrolling_history` and spread
+    // `TermConfig::default()` (disabling `kitty_keyboard`).
+    let env = IsolatedEnv::new("term-opts-preserve");
+    let script = "printf 'READY\\n'; read dummy; i=1; while [ $i -le 60 ]; do printf 'LINE-%03d\\n' $i; i=$((i+1)); done; printf '\\033[?u'; printf 'DONE_OPTS\\n'";
+    let mut sess = SyntheticPty::spawn(
+        &env,
+        "/bin/sh",
+        &["-c", script],
+        80,
+        12,
+        500,
+        "",
+        None,
+        HashMap::new(),
+    );
+    assert!(sess.wait_for_text("READY", Duration::from_secs(5)));
+
+    // Before any scrollback exists (history_size == 0), update word_separator
+    // via `set_default_cursor` (the exact path used by Settings and config reload).
+    assert_eq!(sess.pty.term.lock().grid().history_size(), 0);
+    sess.pty.set_default_cursor(
+        alacritty_terminal::vte::ansi::CursorShape::Beam,
+        true,
+        500,
+        "/",
+    );
+
+    // Trigger 60 lines of output + a kitty keyboard query (`CSI ? u`).
+    sess.pty.write(b"\n".to_vec());
+    assert!(
+        sess.wait_for_text("DONE_OPTS", Duration::from_secs(5)),
+        "screen:\n{}",
+        sess.screen_text()
+    );
+    sess.pump_for(Duration::from_millis(150));
+
+    let hist = sess.pty.term.lock().grid().history_size();
+    assert!(
+        hist >= 40,
+        "scrollback must still grow up to configured cap (500) after updating word_separator, got {hist}"
+    );
+    assert!(
+        sess.events
+            .iter()
+            .any(|ev| matches!(ev, UserEvent::PtyWrite(_, s) if s == "\x1b[?0u")),
+        "kitty_keyboard must remain enabled (answering CSI ? u) after updating word_separator; events={:?}",
+        sess.events
+    );
+    assert!(sess.wait_for_exit(Duration::from_secs(5)));
 }

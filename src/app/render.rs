@@ -364,6 +364,7 @@ impl App {
                 area
             });
         let single_pane_header_h = self.pane_header_h() as f32;
+        let show_terminal_preedit = self.active_overlay() == ActiveOverlay::None;
 
         let (Some(renderer), Some(pty)) = (self.renderer.as_mut(), self.pty.as_ref()) else {
             self.minimap_cache = minimap_cache;
@@ -915,7 +916,9 @@ impl App {
         // a composition is in flight (idle-safe: `preedit` is `None` otherwise).
         // We anchor at `cur_cursor_cell` (the cursor is visible during composition)
         // or fall back to the raw cursor cell so a hidden-cursor IME still shows.
-        if let Some(preedit) = self.preedit.as_ref().filter(|p| !p.is_empty()) {
+        if show_terminal_preedit
+            && let Some(preedit) = self.preedit.as_ref().filter(|p| !p.is_empty())
+        {
             let anchor = cur_cursor_cell.or_else(|| {
                 let r = cursor_row;
                 let c = cursor_col;
@@ -1242,6 +1245,12 @@ impl App {
             if help_result.close {
                 self.help_open = false;
                 self.overlay_opened_by_press = false;
+                if ime::cancel_preedit(&mut self.preedit)
+                    && let Some(w) = self.window.as_ref()
+                {
+                    w.set_ime_allowed(false);
+                    w.set_ime_allowed(true);
+                }
                 self.force_full_redraw = true;
             }
         }

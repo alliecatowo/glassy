@@ -78,10 +78,14 @@ impl super::App {
     /// PTY. Resets any stale visual state and toggles `TermMode::VI` on so the
     /// terminal reports the vi cursor for rendering.
     pub(crate) fn vi_enter(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(pty) = self.pty.as_ref() else {
+        if self.pty.is_none() {
             self.push_toast("Copy mode unavailable");
             return;
-        };
+        }
+        self.cancel_ime_composition(Some(event_loop));
+        self.dismiss_chrome_menus();
+        self.tab_rename = None;
+        let pty = self.pty.as_ref().unwrap();
         {
             let mut term = pty.term.lock();
             if !term.mode().contains(TermMode::VI) {
@@ -111,6 +115,7 @@ impl super::App {
         self.vi.active = false;
         self.vi.visual = VisualKind::None;
         self.vi.pending_g = false;
+        self.cancel_ime_composition(Some(event_loop));
         self.force_full_redraw = true;
         self.mark_dirty(event_loop);
     }

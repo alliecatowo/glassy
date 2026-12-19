@@ -81,21 +81,23 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(not(target_os = "macos"))]
         let attrs = attrs.with_decorations(self.config.decorations);
 
-        // macOS: drop the separate OS title bar and let glassy's own content fill
-        // the whole window (ghostty-style). The traffic-light buttons float over
-        // the top-left; glassy's top chrome band insets past them (see
-        // TRAFFIC_LIGHT_INSET). title_hidden removes the centered title text. When
-        // `decorations = true` the user opted back into the native frame, so leave
-        // the standard decorated NSWindow untouched.
+        // macOS: configure Option-as-Alt on the window (preserving composed
+        // characters on any Option side not opted into Alt), and drop the
+        // separate OS title bar when `decorations = false` (ghostty-style) so
+        // glassy's own content fills the window while native traffic-light
+        // buttons float over the top-left (inset via TRAFFIC_LIGHT_INSET).
         #[cfg(target_os = "macos")]
-        let attrs = if self.config.decorations {
-            attrs
-        } else {
+        let attrs = {
             use winit::platform::macos::WindowAttributesExtMacOS;
-            attrs
-                .with_titlebar_transparent(true)
-                .with_fullsize_content_view(true)
-                .with_title_hidden(true)
+            let attrs = attrs.with_option_as_alt(self.config.macos_option_as_alt.to_winit());
+            if self.config.decorations {
+                attrs
+            } else {
+                attrs
+                    .with_titlebar_transparent(true)
+                    .with_fullsize_content_view(true)
+                    .with_title_hidden(true)
+            }
         };
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -725,6 +727,17 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
+                if !focused {
+                    // Defensively clear held modifiers and any in-flight IME
+                    // composition on focus loss so stale Option side state or
+                    // dead-key marked text never leaks into the next keystroke
+                    // when focus returns.
+                    self.mods = ModifiersState::empty();
+                    self.lalt_pressed = false;
+                    self.ralt_pressed = false;
+                    self.cancel_mod_hold(event_loop);
+                    self.cancel_ime_composition(Some(event_loop));
+                }
                 // DECSET 1004 focus reporting: notify each pane's child that asked
                 // for it. \x1b[I on focus-in, \x1b[O on focus-out. Per-PTY because a
                 // split tab runs an independent program in every pane.
@@ -752,6 +765,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.mods = mods.state();
+                self.lalt_pressed = self.mods.alt_key()
+                    && mods.lalt_state() == winit::keyboard::ModifiersKeyState::Pressed;
+                self.ralt_pressed = self.mods.alt_key()
+                    && mods.ralt_state() == winit::keyboard::ModifiersKeyState::Pressed;
                 // Arm/disarm the modifier-hold numbered tab overlay (⌘-hold on
                 // macOS / Ctrl-hold elsewhere). Idle-safe: only schedules a single
                 // dwell wake; cleared on release or any non-modifier key.

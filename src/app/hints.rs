@@ -204,6 +204,9 @@ impl App {
         if self.pty.is_none() {
             return;
         }
+        self.cancel_ime_composition(Some(event_loop));
+        self.dismiss_chrome_menus();
+        self.tab_rename = None;
         let targets = self.collect_hint_targets();
         if targets.is_empty() {
             self.push_toast("No hints on screen");
@@ -236,6 +239,7 @@ impl App {
     /// redraw so the labels are wiped, then returns to the 0%-idle `Wait` path.
     pub(crate) fn close_hints(&mut self, event_loop: &ActiveEventLoop) {
         if self.hints.take().is_some() {
+            self.cancel_ime_composition(Some(event_loop));
             self.force_full_redraw = true;
             self.mark_dirty(event_loop);
         }

@@ -987,6 +987,63 @@ mod tests {
     }
 
     #[test]
+    fn macos_option_as_alt_parses_all_modes_and_defaults_none() {
+        use crate::input::MacosOptionAsAlt;
+        let def = RawConfig::default().into_settings().unwrap();
+        assert_eq!(def.config.macos_option_as_alt, MacosOptionAsAlt::None);
+
+        for (raw_val, expected) in [
+            ("none", MacosOptionAsAlt::None),
+            ("false", MacosOptionAsAlt::None),
+            ("off", MacosOptionAsAlt::None),
+            ("0", MacosOptionAsAlt::None),
+            ("left", MacosOptionAsAlt::OnlyLeft),
+            ("only_left", MacosOptionAsAlt::OnlyLeft),
+            ("only-left", MacosOptionAsAlt::OnlyLeft),
+            ("right", MacosOptionAsAlt::OnlyRight),
+            ("only_right", MacosOptionAsAlt::OnlyRight),
+            ("only-right", MacosOptionAsAlt::OnlyRight),
+            ("both", MacosOptionAsAlt::Both),
+            ("true", MacosOptionAsAlt::Both),
+            ("on", MacosOptionAsAlt::Both),
+            ("1", MacosOptionAsAlt::Both),
+        ] {
+            let mut raw = RawConfig::default();
+            parse_config_file(&format!("macos_option_as_alt = {raw_val}\n"), &mut raw).unwrap();
+            assert_eq!(
+                raw.into_settings().unwrap().config.macos_option_as_alt,
+                expected,
+                "failed for '{raw_val}'"
+            );
+        }
+
+        let mut bad = RawConfig::default();
+        assert!(parse_config_file("macos_option_as_alt = middle\n", &mut bad).is_err());
+    }
+
+    #[test]
+    fn mac_keymap_shifted_plus_and_brace_chords_match_runtime_keys() {
+        let km = default_keymap(Platform::Mac);
+        for (chord_str, expected) in [
+            ("cmd+shift++", KeyAction::FontIncrease),
+            ("cmd+=", KeyAction::FontIncrease),
+            ("cmd+shift+[", KeyAction::MoveTabLeft),
+            ("cmd+shift+{", KeyAction::MoveTabLeft),
+            ("cmd+shift+]", KeyAction::MoveTabRight),
+            ("cmd+shift+}", KeyAction::MoveTabRight),
+            ("ctrl+tab", KeyAction::NextTab),
+            ("ctrl+shift+tab", KeyAction::PrevTab),
+        ] {
+            let chord = parse_chord(chord_str).unwrap();
+            assert_eq!(
+                km.get(&chord),
+                Some(&expected),
+                "macOS default keymap must map '{chord_str}' to {expected:?}"
+            );
+        }
+    }
+
+    #[test]
     fn font_features_parses_comma_separated() {
         let mut raw = RawConfig::default();
         parse_config_file("font_features = ss01, calt=0, dlig\n", &mut raw).unwrap();

@@ -709,42 +709,12 @@ impl App {
         }
 
         // Word separator for selection: update the config and push the merged
-        // semantic_escape_chars to all live PTYs so double-click word selection
-        // honours the new setting immediately without restarting.
+        // semantic_escape_chars to all live PTYs via `set_default_cursor` so
+        // configured scrollback capacity, cursor defaults, and kitty_keyboard
+        // are all preserved intact.
         if new_config.word_separator != self.config.word_separator {
             self.config.word_separator = new_config.word_separator.clone();
-            let escape_chars = crate::pty::merge_word_separators(
-                alacritty_terminal::term::SEMANTIC_ESCAPE_CHARS,
-                &self.config.word_separator,
-            );
-            // Push to all PTYs: active pane, non-focused panes of the active
-            // tab, and every parked background tab.
-            let push = |pty: &crate::pty::Pty, escape: &str| {
-                use alacritty_terminal::term::Config as TermConfig;
-                let scrollback = pty.term.lock().grid().history_size();
-                let new_term_cfg = TermConfig {
-                    scrolling_history: scrollback,
-                    semantic_escape_chars: escape.to_owned(),
-                    ..TermConfig::default()
-                };
-                pty.term.lock().set_options(new_term_cfg);
-            };
-            if let Some(pty) = self.pty.as_ref() {
-                push(pty, &escape_chars);
-            }
-            if let Some(g) = self.panes.as_ref() {
-                for pty in g.others.values() {
-                    push(pty, &escape_chars);
-                }
-            }
-            for s in &self.background {
-                push(&s.pty, &escape_chars);
-                if let Some(g) = s.panes.as_ref() {
-                    for pty in g.others.values() {
-                        push(pty, &escape_chars);
-                    }
-                }
-            }
+            self.sync_pty_term_options();
         }
 
         // Theme: hot-swap the global theme. If follow_system is on, also recompute
@@ -781,6 +751,43 @@ impl App {
         ) {
             self.dirty = true;
             self.force_full_redraw = true;
+        }
+        if new_config.macos_option_as_alt != self.config.macos_option_as_alt {
+            self.config.macos_option_as_alt = new_config.macos_option_as_alt;
+            #[cfg(target_os = "macos")]
+            if let Some(window) = self.window.as_ref() {
+                use winit::platform::macos::WindowExtMacOS;
+                window.set_option_as_alt(self.config.macos_option_as_alt.to_winit());
+            }
+        }
+    }
+
+    /// Push live `TermConfig` options (configured scrollback cap, cursor
+    /// defaults, merged `word_separator`, and `kitty_keyboard: true`) to every
+    /// active and background PTY via [`Pty::set_default_cursor`].
+    pub(crate) fn sync_pty_term_options(&self) {
+        let shape = self.config.cursor_style.to_cursor_shape();
+        let blink = self.config.cursor_blink;
+        let scrollback = self.config.scrollback;
+        let sep = self.config.word_separator.as_str();
+        let push = |pty: &crate::pty::Pty| {
+            pty.set_default_cursor(shape, blink, scrollback, sep);
+        };
+        if let Some(pty) = self.pty.as_ref() {
+            push(pty);
+        }
+        if let Some(g) = self.panes.as_ref() {
+            for pty in g.others.values() {
+                push(pty);
+            }
+        }
+        for s in &self.background {
+            push(&s.pty);
+            if let Some(g) = s.panes.as_ref() {
+                for pty in g.others.values() {
+                    push(pty);
+                }
+            }
         }
     }
 }

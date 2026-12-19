@@ -71,6 +71,10 @@ declare_class!(
         fn copy(&self, _sender: Option<&AnyObject>) {
             self.fire(KeyAction::Copy);
         }
+        #[method(glassyCut:)]
+        fn cut(&self, _sender: Option<&AnyObject>) {
+            let _ = self.ivars().proxy.send_event(UserEvent::MenuCut);
+        }
         #[method(glassyPaste:)]
         fn paste(&self, _sender: Option<&AnyObject>) {
             self.fire(KeyAction::Paste);
@@ -98,6 +102,14 @@ declare_class!(
         #[method(glassyPrevTab:)]
         fn prev_tab(&self, _sender: Option<&AnyObject>) {
             self.fire(KeyAction::PrevTab);
+        }
+        #[method(glassyMoveTabLeft:)]
+        fn move_tab_left(&self, _sender: Option<&AnyObject>) {
+            self.fire(KeyAction::MoveTabLeft);
+        }
+        #[method(glassyMoveTabRight:)]
+        fn move_tab_right(&self, _sender: Option<&AnyObject>) {
+            self.fire(KeyAction::MoveTabRight);
         }
         #[method(glassyFullscreen:)]
         fn fullscreen(&self, _sender: Option<&AnyObject>) {
@@ -239,6 +251,7 @@ pub fn install_menu_bar(proxy: EventLoopProxy<UserEvent>) {
 
         // Edit menu.
         let edit_items = [
+            item(mtm, t, "Cut", sel!(glassyCut:), "x"),
             item(mtm, t, "Copy", sel!(glassyCopy:), "c"),
             item(mtm, t, "Paste", sel!(glassyPaste:), "v"),
             item(mtm, t, "Select All", sel!(glassySelectAll:), "a"),
@@ -268,8 +281,10 @@ pub fn install_menu_bar(proxy: EventLoopProxy<UserEvent>) {
             responder_item(mtm, "Minimize", sel!(performMiniaturize:), "m"),
             responder_item(mtm, "Zoom", sel!(performZoom:), ""),
             sep(mtm),
-            item(mtm, t, "Next Tab", sel!(glassyNextTab:), "}"),
-            item(mtm, t, "Previous Tab", sel!(glassyPrevTab:), "{"),
+            item(mtm, t, "Next Tab", sel!(glassyNextTab:), ""),
+            item(mtm, t, "Previous Tab", sel!(glassyPrevTab:), ""),
+            item(mtm, t, "Move Tab Left", sel!(glassyMoveTabLeft:), "{"),
+            item(mtm, t, "Move Tab Right", sel!(glassyMoveTabRight:), "}"),
         ];
         submenu(mtm, &bar, "Window", &window_items);
 

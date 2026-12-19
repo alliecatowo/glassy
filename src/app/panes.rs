@@ -183,6 +183,7 @@ impl App {
         self.pty = Some(pty);
 
         self.resize_panes();
+        self.cancel_ime_composition(Some(event_loop));
         self.reset_pointer_state();
         self.force_full_redraw = true;
         self.mark_dirty(event_loop);
@@ -217,6 +218,7 @@ impl App {
         }
         // The focused pane defines the active grid dims; re-sync them.
         self.resize_panes();
+        self.cancel_ime_composition(Some(event_loop));
         self.reset_pointer_state();
         self.force_full_redraw = true;
         self.mark_dirty(event_loop);
@@ -231,6 +233,7 @@ impl App {
             self.close_active_tab(event_loop);
             return;
         }
+        self.cancel_ime_composition(Some(event_loop));
         let g = self.panes.as_mut().unwrap();
         // Closing the (focused) pane collapses the tree; drop any zoom so the
         // promoted sibling renders at its real tiled size, not a stale maximize.
@@ -394,6 +397,7 @@ impl App {
             self.pty = Some(p);
         }
         self.resize_panes();
+        self.cancel_ime_composition(Some(event_loop));
         self.reset_pointer_state();
         self.force_full_redraw = true;
         self.mark_dirty(event_loop);

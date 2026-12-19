@@ -45,9 +45,8 @@ impl App {
                 self.mark_dirty(event_loop);
             }
             MenuAction::Help => {
-                self.help_open = true;
+                self.open_help(event_loop);
                 self.overlay_opened_by_press = true;
-                self.mark_dirty(event_loop);
             }
             MenuAction::QuakeToggle => {
                 self.quake_apply(crate::ipc::IpcCommand::Toggle, event_loop);
@@ -56,9 +55,8 @@ impl App {
             MenuAction::About => {
                 // No standalone About panel; the Help overlay leads with the
                 // version + repo (see `help_rows_from_keymap`), so About opens it.
-                self.help_open = true;
+                self.open_help(event_loop);
                 self.overlay_opened_by_press = true;
-                self.mark_dirty(event_loop);
             }
             MenuAction::CloseTab => self.try_close_active_tab(event_loop),
         }
@@ -136,9 +134,7 @@ impl App {
         self.menu_anchor_px = Some((ax, ay));
         self.menu_sel = 0;
         self.menu_open = true;
-        self.help_open = false;
-        self.settings_open = false;
-        self.overlay_opened_by_press = false;
+        self.close_help_and_settings_state();
         self.force_full_redraw = true;
         self.mark_dirty(event_loop);
     }
@@ -371,6 +367,7 @@ impl App {
                 // /proc state without activating it).
                 let is_active = self.tab_order.get(pos) == Some(&self.active_id);
                 if is_active && self.has_running_child() {
+                    self.cancel_ime_composition(Some(event_loop));
                     self.confirm_close = Some(ConfirmClose::ActiveTab);
                     self.force_full_redraw = true;
                     self.mark_dirty(event_loop);
@@ -442,8 +439,7 @@ impl App {
                     self.menu_anchor = None;
                     self.menu_anchor_px = None;
                 }
-                self.help_open = false;
-                self.settings_open = false;
+                self.close_help_and_settings_state();
                 // The hamburger dropdown does NOT use `overlay_opened_by_press`
                 // for its dismiss (it closes on a press outside the panel via
                 // `menu_hit_test`, never on the opening gesture's release), so we
