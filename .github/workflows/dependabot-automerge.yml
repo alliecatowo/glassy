@@ -124,7 +124,7 @@ jobs:
               '.[] | select(.state == "APPROVED" and .user.type == "User" and .commit_id == $sha) | .user.login' <<<"$reviews")
             permission=none
             for login in $approvers; do
-              permission=$(gh api "repos/$REPO/collaborators/$login/permission" --jq .permission)
+              permission=$(gh api "repos/$REPO/collaborators/$login/permission" --jq .permission) || permission=none
               [[ "$permission" == admin || "$permission" == write ]] && break
             done
             [[ "$permission" == admin || "$permission" == write ]] || skip "waiting for a human approval of $sha"
@@ -137,7 +137,7 @@ jobs:
             # itself rejects any head other than $sha.
             current=$(gh api "repos/$REPO/pulls/$number")
             trusted_pr "$current" || skip "PR changed during evaluation"
-            [[ "$(jq -r .mergeable <<<"$current")" != false ]] || skip "conflicts with $BASE"
+            [[ "$(jq -r .mergeable <<<"$current")" == true ]] || skip "not (yet) known to be mergeable"
             gh api --method PUT "repos/$REPO/pulls/$number/merge" -f sha="$sha" -f merge_method=squash >/dev/null
             echo "PR #$number: merged $sha"
           }
