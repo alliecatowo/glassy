@@ -461,10 +461,6 @@ fn is_path_char(c: char) -> bool {
 /// For selections that do not encounter these hazards, delegates directly to
 /// `Term::selection_to_string` so custom tab-stop semantics match upstream
 /// byte-for-byte.
-///
-/// `#[allow(dead_code)]`: unit-tested here; wiring `App::copy_selection` in
-/// `src/app/input.rs` is tracked as a non-leased follow-up.
-#[allow(dead_code)]
 pub(crate) fn selection_to_string_safe<T>(term: &Term<T>) -> Option<String> {
     let selection = term.selection.as_ref()?;
     let range = selection.to_range(term)?;
@@ -493,7 +489,6 @@ pub(crate) fn selection_to_string_safe<T>(term: &Term<T>) -> Option<String> {
     Some(extract_selection_range(term, selection.ty, range))
 }
 
-#[allow(dead_code)]
 fn selection_hits_upstream_hazard<T>(
     term: &Term<T>,
     ty: SelectionType,
@@ -546,7 +541,6 @@ fn selection_hits_upstream_hazard<T>(
     }
 }
 
-#[allow(dead_code)]
 fn extract_selection_range<T>(term: &Term<T>, ty: SelectionType, range: SelectionRange) -> String {
     match ty {
         SelectionType::Block => {
@@ -577,7 +571,6 @@ fn extract_selection_range<T>(term: &Term<T>, ty: SelectionType, range: Selectio
     }
 }
 
-#[allow(dead_code)]
 fn extract_selection_bounds<T>(term: &Term<T>, start: Point, end: Point) -> String {
     let mut res = String::new();
     let last_col = Column(term.columns() - 1);
@@ -597,7 +590,6 @@ fn extract_selection_bounds<T>(term: &Term<T>, start: Point, end: Point) -> Stri
     res.strip_suffix('\n').map(str::to_owned).unwrap_or(res)
 }
 
-#[allow(dead_code)]
 fn extract_selection_line<T>(
     term: &Term<T>,
     line: Line,
@@ -1323,6 +1315,30 @@ mod trailing_symbol_tests {
             let cols: Vec<usize> = (0..text.chars().count()).collect();
             let links = scan_plain_links(&text, &cols);
             assert_eq!(links[0].uri, "https://example.com", "tail {tail:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod copy_wiring_tests {
+    /// Every place the app reads the selection must go through
+    /// `selection_to_string_safe`; the upstream call can panic or copy the
+    /// wrong character when a wide glyph wraps.
+    #[test]
+    fn app_reads_selection_only_through_the_safe_extractor() {
+        for (name, source) in [
+            ("input.rs", include_str!("input.rs")),
+            ("multipane.rs", include_str!("multipane.rs")),
+            ("render.rs", include_str!("render.rs")),
+            ("search.rs", include_str!("search.rs")),
+            ("tabs/menu.rs", include_str!("tabs/menu.rs")),
+            ("chrome/status_bar.rs", include_str!("chrome/status_bar.rs")),
+        ] {
+            assert!(
+                !source.contains(".selection_to_string()"),
+                "{name} bypasses selection_to_string_safe"
+            );
+            assert!(source.contains("selection_to_string_safe"), "{name}");
         }
     }
 }

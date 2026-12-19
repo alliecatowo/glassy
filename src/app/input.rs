@@ -338,7 +338,7 @@ impl App {
 
     /// Copy the current selection to the OS clipboard.
     ///
-    /// The plain text comes from alacritty_terminal's `selection_to_string`,
+    /// The plain text comes from [`selection_to_string_safe`](crate::app::selection::selection_to_string_safe),
     /// which already (1) trims trailing padding per row via `line_length`,
     /// (2) joins soft-wrapped (`WRAPLINE`) rows into one logical line while
     /// keeping genuine line-feeds, and (3) renders a `Block` selection one row
@@ -347,7 +347,7 @@ impl App {
     /// monospace-preserving block.
     pub(crate) fn copy_selection(&mut self) {
         let text = match self.pty.as_ref() {
-            Some(pty) => pty.term.lock().selection_to_string(),
+            Some(pty) => crate::app::selection::selection_to_string_safe(&pty.term.lock()),
             None => None,
         };
         let Some(text) = text else { return };
@@ -423,7 +423,7 @@ impl App {
     #[cfg(target_os = "linux")]
     pub(crate) fn copy_selection_to_primary(&mut self) {
         let text = match self.pty.as_ref() {
-            Some(pty) => pty.term.lock().selection_to_string(),
+            Some(pty) => crate::app::selection::selection_to_string_safe(&pty.term.lock()),
             None => None,
         };
         let Some(text) = text else { return };
