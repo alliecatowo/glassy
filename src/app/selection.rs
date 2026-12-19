@@ -359,6 +359,12 @@ fn is_unicode_link_char(c: char) -> bool {
     if ('\u{2500}'..='\u{259F}').contains(&c) {
         return false;
     }
+    // Typographic dashes and ellipsis (U+2010..=U+2027), arrows, and the
+    // private-use area (powerline / icon fonts) trail URLs in prompts and
+    // prose; they are never part of the link.
+    if matches!(c, '\u{2010}'..='\u{2027}' | '\u{2190}'..='\u{21FF}' | '\u{E000}'..='\u{F8FF}') {
+        return false;
+    }
     !matches!(
         c,
         '。' | '、'
@@ -1303,5 +1309,20 @@ mod tests {
             selection_to_string_safe(&term).as_deref(),
             Some("a漢e\u{0301} 🏳\u{FE0F}\u{200D}⚧\u{FE0F} 👨\u{200D}💻\n")
         );
+    }
+}
+
+#[cfg(test)]
+mod trailing_symbol_tests {
+    use super::scan_plain_links;
+
+    #[test]
+    fn typographic_and_powerline_symbols_end_a_link() {
+        for tail in ["\u{2026}", "\u{2014}", "\u{2192}", "\u{E0B0}"] {
+            let text = format!("https://example.com{tail}");
+            let cols: Vec<usize> = (0..text.chars().count()).collect();
+            let links = scan_plain_links(&text, &cols);
+            assert_eq!(links[0].uri, "https://example.com", "tail {tail:?}");
+        }
     }
 }
