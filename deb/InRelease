@@ -4,39 +4,39 @@ Hash: SHA512
 Architectures: amd64
 Codename: stable
 Components: main
-Date: Sat, 19 Dec 2026 02:07:07 +0000
+Date: Sat, 19 Dec 2026 04:47:29 +0000
 Label: glassy
 Origin: glassy
 Suite: stable
 MD5Sum:
- c5f54d676d2797ba1b87834edf77013d            10716 Packages
- e81c64f4f7e1712010bb60bbd57396cc             1725 Packages.gz
- 5c66b0a10019ca830562f0eba170dcd6              136 Release
+ c981aed363a271fdae1d281a9000d0d1            11682 Packages
+ ab59c4d6e7a8c1c059a8cf79f3f13eaa             1838 Packages.gz
+ 959a313d6efd0e67aa7f0a03ba6d87f3              136 Release
 SHA1:
- df450f3e25ce755de12a81ab62f9c2a50e2ee423            10716 Packages
- 123e2bdc3c70813b91befb03cc6af8caee1a9d49             1725 Packages.gz
- 0ad6b3a5a3c30b2537084e0342c6681bf8b48d28              136 Release
+ eadeb0351a982c9324914fca6f6726fd77ac84bd            11682 Packages
+ a0b5dcf8523459c9ebc74d7f67e3b65809b0b63b             1838 Packages.gz
+ 5e62f68d1436693393ca3e827baf9d52fc100647              136 Release
 SHA256:
- 9f4cef8e07c4d6b753e811c58eec7bff985edec0a708edde4f12debfa7fcc4e6            10716 Packages
- f305b10b7e977ee6d1e28da552fa2b2fcea1017b02846e91741f778fa10cf396             1725 Packages.gz
- 05733dc6310b264f5529fe41caa1e56ae708effc9189b6a6623fca66efdaf88a              136 Release
+ bb1b89df55186b6d9724aa5d2b358b6b053cc2bbcab3137423785905868775fe            11682 Packages
+ 2e0b3d141e17c0128a7ea1399255e9e8cb56ad1a48c6127b4ec3953ec3f84019             1838 Packages.gz
+ 771e56e107e01994a52d1bdcbc825d258427492a953e4f07e2fc52c984c5518d              136 Release
 SHA512:
- 38266e40c569aa4cf5f339abb7bf11371bdbcaca8966783a9e5724a87a4b2b79210e441f9b1d28db41f397bbc7344b7322cf77d45912279819500368fd10b940            10716 Packages
- 63c2b0fc35a7e4789df00a5d24cf62944737a52060e8a04d92a775d20d7932deb09d5a5d7c0afd31c052362aa80e33e72aa4f7576ce6423df872aa776173e9c0             1725 Packages.gz
- 131c196f35114f47aa5c148daf889fc1df7a7226bcb0ae82e2a2268d10bb9412e8724938bc3e5e5dfebafcb6456cabf976c1b286ac9d59637879d86125ddb1b4              136 Release
+ 65766321b3c8dccd00c7b89efa321ccd23894c6f2da6171e7ef9ac4e3da8e4261b77b5dc614ea176d040ac1eaa8caffcd44a87e38c513a898c0bd400c63bdcac            11682 Packages
+ f5b6e1ed5d377486c5d862425a22144aad5298a92444d50b8b428f4ad907604d5a1fb80b7264bac340c56f2b306aaa4adaebe7f6abccd3beaeb392565948c136             1838 Packages.gz
+ f675b488392e5fbabeb4078adb034389d87f8d496cc91a38e49d761f99942588853ac544270f97c10044eb6505991c429c6b0d57f54ab474a59466e9a0149fb5              136 Release
 -----BEGIN PGP SIGNATURE-----
 
-iQIzBAEBCgAdFiEE1pG34daHv+/Exa228s3Ua/tDOg4FAmsl5ssACgkQ8s3Ua/tD
-Og5nUhAAsqNaarkqj6lgMINwphf9aMrWGH2p5FaZ/UGbLI/LYqvj/5WughXuhZsR
-q7rckvS5WpFpt2qO2MtOogaWk7/avqM0q+CB3jw+JIFSV5Ls0QcJcjQ1McvdD9iQ
-O5tDnBZwc0o0/LErPoaRUN2cyFDphRRS0HPSlU4InCSGmU4W5pRDhlG4XfLCC7ru
-ELS2fzEZeeuaOq00lS5aGpYoymgE6hoEdaL7zrwM5bAFIpLfy4FOrsdBqZU/3Tts
-9gAwm6vN9pRxVy0jmqCX2pn0RzVPYqWcfIP6QdgK8dsd+exs3AhbuvS4NTlpN2BQ
-S3e6CccUisPyTXPHMclKbJufNv7S9Y+oIhb6HCXQ9mHiv9XM2rM/4pEkYVU7/c/X
-f02TMK6ueQ+PHAMhRSXCiJSGiEGJHVFiyLYSyS232fNeuWk+gXPHwTuxAE1/oKG3
-kMdB8isn603ivtHt6R90WFA4IDnf75I3z87vGT5FNlJEyrNpj0T/RpfJlpOvBF2D
-RCIp5cEOOXsMbDTI0w/cb/JDk9ABG0Ey3m3WRvXDj8EXra9kxe0sWavGPdfefUu1
-LWmcLN8LyxSQjRZIBX/Rp7kXGoQOHJL12yuI/A+We5RiLqC9oyhKyATeKSD2/eQX
-4xnnP13S6XKTSRm+v6C6WPh3Z++6dzLqY+10BuaN0pJ0iqofTXE=
-=8cvW
+iQIzBAEBCgAdFiEE1pG34daHv+/Exa228s3Ua/tDOg4FAmsmDGEACgkQ8s3Ua/tD
+Og4gIA//Sb3iFFOR1bzzP5KKfXE9jTYmnw8sETiQbcPLUjrWBjWIVjGcj93DPqa0
+ZEpA0oGziJhQ0cYyAVNgI+MjSWevaiwpyXGcioM9UOOzzNXzVJ0RQDJt2ZKev2Dz
+HBO/cgZptsnAmxp8SXeV3F1JG1JmVU/2if81J47Xnax0usKktE0+VZYibeP2vCZX
+ljwSBA+NaCKGcO/J7h6/JSrA3EEBekRvgyGgDx+tgm82PiJqZTaTRk5FhcX2DVDM
+vHAmcaJXQvzpO3WkVy9XTHTc80AbM+xQtkrlRsV0sdlM0fTH9uXmfjjidcOt7KV+
+Was0rAd+0DH2lvhwZvC1C3m/BvUmkkf6Yljd9wteffH5TTmWuaMVaKLfHu8wKgWv
+6CJbEoEGPw2HcFVvUcUhd+TwQ7pjv74CryyeI7vB1Exjw2SPBXGqefx4xqxO83m8
+G+S/A5Be4AmW0hF83wwsgbh8OVSIIB30yXWrTbYEs/++840Hwjw313ZaCdiZNZa4
+8Uy5pKVF1DmrFDEtZgLHkxLEetu7pEzdPTiiGjj8nHX2o5JJlxFcygoAI95FFyWG
+t1r6KbnsT+CmoWEXhI5O8RPkGQcyMVMAE6Vkr41D/kWGchxnV1G9pqjaOb+QsuNG
+sNyQeuQB4vvjq1anY5M1bAZ8uY9cQ9ftHqZ6Tu1mLiK6FKhKICs=
+=yWrc
 -----END PGP SIGNATURE-----

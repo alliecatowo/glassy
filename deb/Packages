@@ -229,3 +229,24 @@ Description: A minimal, fast, GPU-accelerated terminal emulator written in Rust.
  reporting, selection, clipboard, scrollback, OSC 8 hyperlinks, tabs, window
  decorations, configurable cursor, translucency, and themeable config.
 
+Package: glassy
+Version: 0.7.2-1
+Architecture: amd64
+Maintainer: Allie <me@allisons.dev>
+Installed-Size: 12115
+Depends: libc6, libdbus-1-3, libfontconfig1, libgcc-s1, libvulkan1, libwayland-client0, libxkbcommon0
+Filename: ./glassy_0.7.2_amd64.deb
+Size: 3864128
+MD5sum: ea4461a3f6b78c3224f5f425e7d2b47b
+SHA1: d674d185ce101ed6e12832f1d492c39d598ef0a2
+SHA256: 6a0313c94f20459298023fc553174771c61ebd1c9615e43b64f52274be87bb87
+Section: x11
+Priority: optional
+Homepage: https://github.com/alliecatowo/glassy
+Description: A minimal, fast, GPU-accelerated terminal emulator written in Rust.
+ glassy is a small, fast, GPU-accelerated terminal emulator written in Rust. It
+ draws the grid with an instanced wgpu renderer fed by a dynamic glyph atlas,
+ and supports 24-bit truecolor, color emoji, procedural box-drawing, mouse
+ reporting, selection, clipboard, scrollback, OSC 8 hyperlinks, tabs, window
+ decorations, configurable cursor, translucency, and themeable config.
+
