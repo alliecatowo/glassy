@@ -17,6 +17,10 @@ shipped.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Unicode links.** Plain-text URL/path detection now handles wide CJK and emoji cells and combining marks, and links may contain non-ASCII characters. Text starting with `//` is no longer treated as a file link.
+
 ## [0.7.0] - 2026-12-18
 
 ### Added
