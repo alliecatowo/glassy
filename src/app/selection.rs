@@ -1321,24 +1321,40 @@ mod trailing_symbol_tests {
 
 #[cfg(test)]
 mod copy_wiring_tests {
+    use std::path::Path;
+
     /// Every place the app reads the selection must go through
     /// `selection_to_string_safe`; the upstream call can panic or copy the
     /// wrong character when a wide glyph wraps.
     #[test]
     fn app_reads_selection_only_through_the_safe_extractor() {
-        for (name, source) in [
-            ("input.rs", include_str!("input.rs")),
-            ("multipane.rs", include_str!("multipane.rs")),
-            ("render.rs", include_str!("render.rs")),
-            ("search.rs", include_str!("search.rs")),
-            ("tabs/menu.rs", include_str!("tabs/menu.rs")),
-            ("chrome/status_bar.rs", include_str!("chrome/status_bar.rs")),
-        ] {
-            assert!(
-                !source.contains(".selection_to_string()"),
-                "{name} bypasses selection_to_string_safe"
-            );
-            assert!(source.contains("selection_to_string_safe"), "{name}");
+        fn walk(dir: &Path, offenders: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, offenders);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && !path.ends_with("app/selection.rs")
+                {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    for (i, line) in source.lines().enumerate() {
+                        if !line.trim_start().starts_with("//")
+                            && line.contains(".selection_to_string()")
+                        {
+                            offenders.push(format!("{}:{}", path.display(), i + 1));
+                        }
+                    }
+                }
+            }
         }
+        let mut offenders = Vec::new();
+        walk(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app"),
+            &mut offenders,
+        );
+        assert!(
+            offenders.is_empty(),
+            "bypasses selection_to_string_safe: {offenders:?}"
+        );
     }
 }
