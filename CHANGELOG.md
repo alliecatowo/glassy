@@ -43,6 +43,7 @@ shipped.
 - **Saving settings no longer wipes an unreadable config file.** Settings saves and profile save/delete/rename previously treated a `glassy.conf` that existed but couldn't be read (permission denied, invalid UTF-8) as empty and overwrote it with only the changed keys. They now leave the file byte-for-byte intact and report a `reading config …` error; a missing file is still created as before (Issue #91).
 - **Window title after a focused split pane exits.** Closing or exiting the focused pane of a split now switches the native window title to the surviving pane's last OSC title right away, instead of keeping the exited pane's title until you change tabs. Custom tab names still take precedence (Issue #93).
 - **`install.sh` checksum lookup under `set -euo pipefail`.** Missing `SHA256SUMS` entries now reach the clean `unverified` diagnostic instead of aborting silently inside `grep`, and PATH checks use fixed-string matching (`grep -Fq`).
+- **Feedback on refused or failed link opens.** Clicking or activating a link with a blocked scheme (such as `mailto:` or `ssh:`), a blocked `file://` path, or a failing/missing system opener (`open`/`xdg-open`) now surfaces an in-app toast instead of silently doing nothing, and split-pane tabs now paint in-app toasts too.
 
 ## [0.6.2] - 2026-10-03
 

@@ -231,49 +231,43 @@ impl App {
 
     /// Open a URL with the system handler, detached. Restricted to web/file
     /// schemes so terminal output can't launch arbitrary URI handlers.
-    pub(crate) fn open_url(url: &str) {
-        let allowed = if url.starts_with("http://") || url.starts_with("https://") {
-            true
-        } else if let Some(raw_path) = url.strip_prefix("file://") {
-            // file:// is permitted for genuine local links, but terminal output
-            // must not be able to hand the opener a path that launches arbitrary
-            // handlers or pokes pseudo-filesystems. The blocklist must run on the
-            // DECODED, normalized path — otherwise `%2e%2e`, `%2f`, or a
-            // percent-encoded `/proc` slips straight past a raw-string check.
-            file_url_path_allowed(raw_path)
-        } else {
-            false
-        };
-        if !allowed {
-            log::warn!("refusing to open {url}: scheme/path not allowed");
-            return;
-        }
-        // Per-platform system opener. (The scheme/path allowlist above runs first.)
+    /// Returns `Err` when the scheme/path is refused or the system opener
+    /// fails to spawn, so callers can surface feedback to the user.
+    pub(crate) fn open_url(url: &str) -> Result<(), OpenUrlError> {
         #[cfg(target_os = "macos")]
-        let mut cmd = {
-            let mut c = std::process::Command::new("open");
-            c.arg(url);
-            c
-        };
+        const OPENER: &str = "open";
         #[cfg(target_os = "windows")]
-        let mut cmd = {
-            // `start` is a cmd builtin; the empty "" is the window-title arg so a
-            // quoted URL isn't mistaken for the title.
-            let mut c = std::process::Command::new("cmd");
-            // cmd.exe re-parses the line, so `&`, `^`, quotes etc. in the URL could
-            // break out into a second command; percent-encode them first.
-            c.args(["/C", "start", "", &windows_safe_url(url)]);
-            c
-        };
+        const OPENER: &str = "cmd";
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let mut cmd = {
-            let mut c = std::process::Command::new("xdg-open");
-            c.arg(url);
-            c
-        };
-        if let Err(e) = cmd.spawn() {
-            log::warn!("failed to open {url}: {e}");
-        }
+        const OPENER: &str = "xdg-open";
+
+        open_url_with(url, OPENER, |url| {
+            // Per-platform system opener. (The scheme/path allowlist runs first.)
+            #[cfg(target_os = "macos")]
+            let mut cmd = {
+                let mut c = std::process::Command::new(OPENER);
+                c.arg(url);
+                c
+            };
+            #[cfg(target_os = "windows")]
+            let mut cmd = {
+                // `start` is a cmd builtin; the empty "" is the window-title arg so a
+                // quoted URL isn't mistaken for the title.
+                let mut c = std::process::Command::new(OPENER);
+                // cmd.exe re-parses the line, so `&`, `^`, quotes etc. in the URL could
+                // break out into a second command; percent-encode them first.
+                c.args(["/C", "start", "", &windows_safe_url(url)]);
+                c
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let mut cmd = {
+                let mut c = std::process::Command::new(OPENER);
+                c.arg(url);
+                c
+            };
+            cmd.spawn()?;
+            Ok(())
+        })
     }
 
     /// Total number of open tabs (active + background).
@@ -891,6 +885,111 @@ fn scratch_shell_parts(program: String, cmdline: &str) -> (String, Vec<String>) 
     )
 }
 
+/// Why [`App::open_url`] refused or failed to open a link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OpenUrlError {
+    /// URI scheme is not in the allowlist (`http://`, `https://`, `file://`).
+    /// Carries the parsed RFC 3986 scheme name when one is present (e.g.
+    /// `"mailto"`, `"ssh"`).
+    BlockedScheme(Option<String>),
+    /// A `file://` URI targeted a blocked path (pseudo-filesystem, executable
+    /// extension, or file with an execute bit set).
+    BlockedPath,
+    /// Spawning the platform opener (`open` / `xdg-open` / `cmd`) failed.
+    SpawnFailed {
+        opener: &'static str,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for OpenUrlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BlockedScheme(Some(scheme)) => write!(f, "Blocked link scheme: {scheme}"),
+            Self::BlockedScheme(None) => f.write_str("Blocked link: unsupported scheme"),
+            Self::BlockedPath => f.write_str("Blocked file link: path not allowed"),
+            Self::SpawnFailed { opener, reason } => {
+                write!(f, "Failed to open link ({opener}): {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for OpenUrlError {}
+
+impl OpenUrlError {
+    /// Short user-facing description suitable for an in-app toast notification.
+    pub(crate) fn toast_message(&self) -> String {
+        self.to_string()
+    }
+}
+
+/// Extract the RFC 3986 scheme name before `:` (`ALPHA *( ALPHA / DIGIT / "+" /
+/// "-" / "." )`), if one is present. Rejecting anything outside that ASCII set
+/// keeps control characters and arbitrary untrusted terminal bytes out of toast
+/// messages.
+fn url_scheme(url: &str) -> Option<&str> {
+    let (scheme, _) = url.split_once(':')?;
+    let mut bytes = scheme.bytes();
+    let first = bytes.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        Some(scheme)
+    } else {
+        None
+    }
+}
+
+/// Validate `url` against the scheme/path allowlist (`http://`, `https://`, and
+/// safe `file://` paths). The allowlist itself is intentionally strict so
+/// untrusted terminal output cannot invoke arbitrary URI handlers or launch
+/// local executables.
+fn validate_url(url: &str) -> Result<(), OpenUrlError> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Ok(())
+    } else if let Some(raw_path) = url.strip_prefix("file://") {
+        // file:// is permitted for genuine local links, but terminal output
+        // must not be able to hand the opener a path that launches arbitrary
+        // handlers or pokes pseudo-filesystems. The blocklist must run on the
+        // DECODED, normalized path — otherwise `%2e%2e`, `%2f`, or a
+        // percent-encoded `/proc` slips straight past a raw-string check.
+        if file_url_path_allowed(raw_path) {
+            Ok(())
+        } else {
+            Err(OpenUrlError::BlockedPath)
+        }
+    } else {
+        let scheme = url_scheme(url).map(str::to_string);
+        Err(OpenUrlError::BlockedScheme(scheme))
+    }
+}
+
+/// Validate `url` and invoke `spawn_opener` with it. Factored out of
+/// [`App::open_url`] so unit tests can exercise both the allowlist check and
+/// spawn-failure error path without launching a real system browser/handler.
+fn open_url_with(
+    url: &str,
+    opener: &'static str,
+    spawn_opener: impl FnOnce(&str) -> std::io::Result<()>,
+) -> Result<(), OpenUrlError> {
+    if let Err(err) = validate_url(url) {
+        log::warn!("refusing to open {url:?}: {err}");
+        return Err(err);
+    }
+    if let Err(e) = spawn_opener(url) {
+        log::warn!("failed to open {url:?}: {e}");
+        let reason = if e.kind() == std::io::ErrorKind::NotFound {
+            "not found".to_string()
+        } else {
+            e.to_string()
+        };
+        return Err(OpenUrlError::SpawnFailed { opener, reason });
+    }
+    Ok(())
+}
+
 /// Percent-encode the characters `cmd.exe` treats as metacharacters so a URL
 /// handed to `cmd /C start` cannot terminate the command and run another.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1000,7 +1099,8 @@ fn normalize_path_segments(path: &str) -> String {
 #[cfg(test)]
 mod url_tests {
     use super::{
-        decode_percent_lossy, file_url_path_allowed, normalize_path_segments, windows_safe_url,
+        App, OpenUrlError, decode_percent_lossy, file_url_path_allowed, normalize_path_segments,
+        open_url_with, windows_safe_url,
     };
 
     #[test]
@@ -1104,6 +1204,172 @@ mod url_tests {
         assert_eq!(normalize_path_segments("/a/./b"), "/a/b");
         assert_eq!(normalize_path_segments("/a/../../b"), "/b"); // can't pop past root
         assert_eq!(normalize_path_segments("/proc/../proc"), "/proc");
+    }
+
+    #[test]
+    fn open_url_refuses_blocked_schemes_with_feedback() {
+        for (url, scheme) in [
+            ("mailto:a@b.c", "mailto"),
+            ("ssh://user@example.com", "ssh"),
+            ("javascript:alert(1)", "javascript"),
+        ] {
+            let err = App::open_url(url).unwrap_err();
+            let expected = OpenUrlError::BlockedScheme(Some(scheme.to_string()));
+            assert_eq!(err, expected);
+            let msg = format!("Blocked link scheme: {scheme}");
+            assert_eq!(err.toast_message(), msg);
+        }
+    }
+
+    #[test]
+    fn open_url_refuses_malformed_and_schemeless_uris() {
+        for bad in ["", "/etc/hosts", "://missing", "123:bad", "bad\x1b[31m:x"] {
+            let err = App::open_url(bad).unwrap_err();
+            assert_eq!(err, OpenUrlError::BlockedScheme(None), "input: {bad:?}");
+            assert_eq!(err.toast_message(), "Blocked link: unsupported scheme");
+        }
+    }
+
+    #[test]
+    fn open_url_refuses_blocked_file_paths() {
+        let proc_err = App::open_url("file:///proc/self/mem").unwrap_err();
+        assert_eq!(proc_err, OpenUrlError::BlockedPath);
+        let msg = proc_err.toast_message();
+        assert_eq!(msg, "Blocked file link: path not allowed");
+
+        let app_err = App::open_url("file:///Applications/Evil.app").unwrap_err();
+        assert_eq!(app_err, OpenUrlError::BlockedPath);
+    }
+
+    #[test]
+    fn open_url_with_allows_web_and_safe_file_and_skips_spawn_on_refusal() {
+        for allowed in [
+            "http://example.com",
+            "https://example.com/path?q=1",
+            "file:///home/alice/notes.txt",
+        ] {
+            let mut seen = None;
+            let res = open_url_with(allowed, "xdg-open", |u| {
+                seen = Some(u.to_string());
+                Ok(())
+            });
+            assert_eq!(res, Ok(()));
+            assert_eq!(seen.as_deref(), Some(allowed));
+        }
+
+        let mut spawned = false;
+        let refused = open_url_with("mailto:a@b.c", "xdg-open", |_| {
+            spawned = true;
+            Ok(())
+        });
+        assert_eq!(
+            refused,
+            Err(OpenUrlError::BlockedScheme(Some("mailto".to_string())))
+        );
+        assert!(!spawned, "opener must not be spawned for refused links");
+    }
+
+    #[test]
+    fn open_url_with_reports_spawn_failures() {
+        use std::io::{Error, ErrorKind};
+
+        let missing = open_url_with("https://example.com", "xdg-open", |_| {
+            Err(Error::new(ErrorKind::NotFound, "missing"))
+        })
+        .unwrap_err();
+        assert_eq!(
+            missing,
+            OpenUrlError::SpawnFailed {
+                opener: "xdg-open",
+                reason: "not found".to_string(),
+            }
+        );
+        assert_eq!(
+            missing.toast_message(),
+            "Failed to open link (xdg-open): not found"
+        );
+
+        let denied = open_url_with("https://example.com", "open", |_| {
+            Err(Error::new(ErrorKind::PermissionDenied, "denied"))
+        })
+        .unwrap_err();
+        assert_eq!(
+            denied,
+            OpenUrlError::SpawnFailed {
+                opener: "open",
+                reason: "denied".to_string(),
+            }
+        );
+        let msg = denied.toast_message();
+        assert_eq!(msg, "Failed to open link (open): denied");
+    }
+
+    #[test]
+    fn open_url_allowlist_stays_case_sensitive() {
+        for (url, scheme) in [
+            ("HTTP://example.com", "HTTP"),
+            ("HTTPS://example.com/path", "HTTPS"),
+            ("FILE:///tmp/notes.txt", "FILE"),
+        ] {
+            let err = App::open_url(url).unwrap_err();
+            assert_eq!(err, OpenUrlError::BlockedScheme(Some(scheme.to_string())));
+            assert_eq!(
+                err.toast_message(),
+                format!("Blocked link scheme: {scheme}")
+            );
+        }
+    }
+
+    #[test]
+    fn open_url_parses_rfc3986_scheme_punctuation_and_rejects_invalid() {
+        for (url, scheme) in [
+            ("svn+ssh://example.com/repo", "svn+ssh"),
+            ("my-app.v1:open", "my-app.v1"),
+        ] {
+            let err = App::open_url(url).unwrap_err();
+            assert_eq!(err, OpenUrlError::BlockedScheme(Some(scheme.to_string())));
+        }
+        for bad in [
+            "+bad:x",
+            "-bad:x",
+            ".bad:x",
+            "bad/scheme:x",
+            "bad\nscheme:x",
+        ] {
+            let err = App::open_url(bad).unwrap_err();
+            assert_eq!(err, OpenUrlError::BlockedScheme(None), "input: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn open_url_with_skips_spawn_on_blocked_file_path() {
+        let mut spawned = false;
+        let err = open_url_with("file:///proc/self/mem", "xdg-open", |_| {
+            spawned = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err, OpenUrlError::BlockedPath);
+        assert!(
+            !spawned,
+            "opener must not be spawned for blocked file paths"
+        );
+    }
+
+    #[test]
+    fn open_url_error_display_matches_toast_message() {
+        let cases = [
+            OpenUrlError::BlockedScheme(Some("mailto".to_string())),
+            OpenUrlError::BlockedScheme(None),
+            OpenUrlError::BlockedPath,
+            OpenUrlError::SpawnFailed {
+                opener: "xdg-open",
+                reason: "not found".to_string(),
+            },
+        ];
+        for err in cases {
+            assert_eq!(err.to_string(), err.toast_message());
+        }
     }
 }
 
