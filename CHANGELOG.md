@@ -17,6 +17,8 @@ shipped.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-18
+
 ### Fixed
 
 - **Copying wide characters at a wrap.** Copy, PRIMARY selection and selection-based search no longer crash or pick up the wrong character when a selection ends where a CJK or emoji glyph wrapped to the next line.
