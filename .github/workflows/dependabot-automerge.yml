@@ -45,8 +45,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           BASE: ${{ github.event.repository.default_branch || 'main' }}
-          # Empty on the schedule, which considers every open Dependabot PR.
-          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
 
@@ -77,7 +75,6 @@ jobs:
             pr=$(gh api "repos/$REPO/pulls/$number")
             trusted_pr "$pr" || skip "author, origin, base or state is not eligible"
             sha=$(jq -r .head.sha <<<"$pr")
-            [[ -z "$RUN_SHA" || "$sha" == "$RUN_SHA" ]] || skip "CI ran on a stale revision"
 
             # Exactly one commit, written and signed through GitHub for Dependabot.
             # Its message carries the update metadata, so anything else is refused.
@@ -104,7 +101,8 @@ jobs:
             jq -e 'add | length > 0 and all(.[]; (.filename | startswith(".github/")) | not)' >/dev/null <<<"$files" \
               || skip "changes .github/, merge it by hand"
 
-            # Every check the default branch requires, on this exact SHA.
+            # Every check the default branch requires, on this exact SHA. Only
+            # GitHub Actions runs count; a check from elsewhere blocks the merge.
             contexts=$(gh api "repos/$REPO/rules/branches/$BASE" \
               --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context')
             [[ -n "$contexts" ]] || skip "no required status checks are configured"
@@ -139,12 +137,15 @@ jobs:
             # itself rejects any head other than $sha.
             current=$(gh api "repos/$REPO/pulls/$number")
             trusted_pr "$current" || skip "PR changed during evaluation"
+            [[ "$(jq -r .mergeable <<<"$current")" != false ]] || skip "conflicts with $BASE"
             gh api --method PUT "repos/$REPO/pulls/$number/merge" -f sha="$sha" -f merge_method=squash >/dev/null
             echo "PR #$number: merged $sha"
           }
 
+          # Every run looks at every open Dependabot PR at its current head:
+          # concurrency drops superseded pending runs, so none may own a PR.
           numbers=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
-            --jq ".[] | select(.user.id == $DEPENDABOT_ID and (\"$RUN_SHA\" == \"\" or .head.sha == \"$RUN_SHA\")) | .number")
+            --jq ".[] | select(.user.id == $DEPENDABOT_ID) | .number")
 
           failed=0
           for number in $numbers; do
